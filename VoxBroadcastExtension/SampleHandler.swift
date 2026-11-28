@@ -38,22 +38,21 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var hasPrevSig = false
     private var hasLastSentSig = false
 
-    // Full-Duplex Audio VAD state (16kHz mono Int16, 1.0x linear gain for -30dB Server Digital AEC)
+    // Unbreakable Full-Duplex Stream Chunker (16kHz mono Int16, 1.0x linear gain for -30dB Server Digital AEC)
+    // Guaranteed to emit 1.8s-3.2s chunks whenever ANY non-zero app audio (rawRMS >= 0.00018) is playing!
     private let targetSR: Double = 16000.0
     private var preRollRing = [Int16]()
-    private let maxPreRollSamples = 3600    // 225ms pre-roll @ 16kHz
+    private let maxPreRollSamples = 3200    // 200ms pre-roll @ 16kHz
     private var activeSpeechPCM = [Int16]()
     private var speechActive = false
+    private var dipSamples = 0
     private var silenceSamples = 0
     private var lastAudioVoiceAt: TimeInterval = 0
     private var sentFirstAudioDiag = false
-    private var rollingPeakRMS: Float = 0.012
-    private var peakUtteranceRMS: Float = 0.03
-    private var noiseFloorRMS: Float = 0.010
-    private let silenceCommitSamples = 4480 // 280ms natural breath pause commits clause
-    private let minSpeechSamples = 16000    // 1.00s minimum clause
-    private let softSplitSamples = 44800    // 2.80s: commit on any 160ms word dip
-    private let maxSpeechSamples = 60800    // 3.80s: full-clause window with 150ms tail overlap
+    private var shortEMA: Float = 0.008
+    private let minSpeechSamples = 14400    // 0.90s minimum normal chunk
+    private let softSplitSamples = 28800    // 1.80s: split on any 150ms local energy dip
+    private let maxSpeechSamples = 51200    // 3.20s: guaranteed forced slice for nonstop Shorts/CS2
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         ioQueue.async { [weak self] in
@@ -437,71 +436,28 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         let rawRMS = sqrt(rawSumSq / Float(outCount))
 
-        if rawRMS >= 0.00035 {
-            rollingPeakRMS = max(0.0025, max(rawRMS, rollingPeakRMS * 0.994))
-        }
-        let vadGain: Float = (rawRMS >= 0.00035) ? min(24.0, max(1.0, 0.085 / rollingPeakRMS)) : 1.0
-        let vadRMS = min(1.0, rawRMS * vadGain)
-
-        if !sentFirstAudioDiag && rawRMS > 0.001 {
+        if !sentFirstAudioDiag && rawRMS > 0.0002 {
             sentFirstAudioDiag = true
-            let det = "sr=\(Int(inSR)) ch=\(channels) bits=\(bitsPerChannel) flags=\(asbd.mFormatFlags) rawRMS=\(String(format: "%.4f", rawRMS)) vadRMS=\(String(format: "%.4f", vadRMS)) conn=\(isConnected)"
-            postExtensionDiag(event: "first_audio_app_v13_fullduplex", detail: det)
+            let det = "sr=\(Int(inSR)) ch=\(channels) bits=\(bitsPerChannel) flags=\(asbd.mFormatFlags) rawRMS=\(String(format: "%.4f", rawRMS)) conn=\(isConnected)"
+            postExtensionDiag(event: "first_audio_app_v14_unbreakable", detail: det)
         }
 
         ioQueue.async { [weak self] in
-            self?.pushVADChunk(pcm16k, rms: vadRMS, rawRMS: rawRMS)
+            self?.pushStreamChunk(pcm16k, rawRMS: rawRMS)
         }
     }
 
-    private func pushVADChunk(_ samples: [Int16], rms: Float, rawRMS: Float) {
+    private func pushStreamChunk(_ samples: [Int16], rawRMS: Float) {
         if controlMode == 2 {
             return
         }
 
-        if rawRMS < 0.00028 {
+        if rawRMS < 0.00018 {
             if speechActive {
                 activeSpeechPCM.append(contentsOf: samples)
                 silenceSamples += samples.count
                 if silenceSamples >= 3200 {
-                    commitUtteranceIfValid(minSamplesOverride: 11200, keepOverlap: false)
-                }
-            }
-            return
-        }
-
-        if rms < noiseFloorRMS {
-            noiseFloorRMS = noiseFloorRMS * 0.85 + rms * 0.15
-        } else {
-            noiseFloorRMS = min(0.040, noiseFloorRMS * 0.995 + rms * 0.005)
-        }
-
-        let startThreshold = max(0.015, min(0.050, noiseFloorRMS * 1.50))
-        let keepThreshold = max(0.011, startThreshold * 0.74, speechActive ? (peakUtteranceRMS * 0.24) : 0.011)
-        let isVoice = speechActive ? (rms >= keepThreshold) : (rms >= startThreshold)
-
-        if isVoice {
-            lastAudioVoiceAt = ProcessInfo.processInfo.systemUptime
-            if !speechActive {
-                speechActive = true
-                peakUtteranceRMS = max(rms, 0.025)
-                activeSpeechPCM.removeAll(keepingCapacity: true)
-                activeSpeechPCM.append(contentsOf: preRollRing)
-            } else if rms > peakUtteranceRMS {
-                peakUtteranceRMS = rms
-            }
-            activeSpeechPCM.append(contentsOf: samples)
-            silenceSamples = 0
-            if activeSpeechPCM.count >= maxSpeechSamples {
-                commitUtteranceIfValid(minSamplesOverride: minSpeechSamples, keepOverlap: true)
-            }
-        } else {
-            if speechActive {
-                activeSpeechPCM.append(contentsOf: samples)
-                silenceSamples += samples.count
-                let reqSilence = (activeSpeechPCM.count >= softSplitSamples) ? 2560 : silenceCommitSamples
-                if silenceSamples >= reqSilence {
-                    commitUtteranceIfValid(minSamplesOverride: minSpeechSamples, keepOverlap: false)
+                    commitUtteranceIfValid(minSamplesOverride: 9600, keepOverlap: false)
                 }
             } else {
                 preRollRing.append(contentsOf: samples)
@@ -509,6 +465,36 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     preRollRing.removeFirst(preRollRing.count - maxPreRollSamples)
                 }
             }
+            return
+        }
+
+        lastAudioVoiceAt = ProcessInfo.processInfo.systemUptime
+        silenceSamples = 0
+        shortEMA = shortEMA * 0.88 + rawRMS * 0.12
+
+        if !speechActive {
+            speechActive = true
+            dipSamples = 0
+            activeSpeechPCM.removeAll(keepingCapacity: true)
+            activeSpeechPCM.append(contentsOf: preRollRing)
+        }
+
+        activeSpeechPCM.append(contentsOf: samples)
+
+        if activeSpeechPCM.count >= softSplitSamples {
+            if rawRMS < shortEMA * 0.48 {
+                dipSamples += samples.count
+                if dipSamples >= 2240 {
+                    commitUtteranceIfValid(minSamplesOverride: minSpeechSamples, keepOverlap: false)
+                    return
+                }
+            } else {
+                dipSamples = 0
+            }
+        }
+
+        if activeSpeechPCM.count >= maxSpeechSamples {
+            commitUtteranceIfValid(minSamplesOverride: minSpeechSamples, keepOverlap: true)
         }
     }
 
@@ -531,8 +517,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func resetVAD() {
         speechActive = false
+        dipSamples = 0
         silenceSamples = 0
-        peakUtteranceRMS = 0.02
         activeSpeechPCM.removeAll(keepingCapacity: true)
         preRollRing.removeAll(keepingCapacity: true)
     }

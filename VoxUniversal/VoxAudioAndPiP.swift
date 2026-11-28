@@ -232,10 +232,9 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
 
     private func configureAudioSession(duckOthers: Bool) {
         let session = AVAudioSession.sharedInstance()
-        // Configure once with [.mixWithOthers, .duckOthers] so original CS2 / YouTube English audio
-        // sits comfortably at ~35% while Vietnamese commentary plays at 100% clarity without background setCategory failures!
+        // Keep [.mixWithOthers] without permanent .duckOthers so YouTube's signal is never crushed (-12dB) 24/7!
         if !sessionCategoryInitialized {
-            let opts: AVAudioSession.CategoryOptions = [.mixWithOthers, .duckOthers]
+            let opts: AVAudioSession.CategoryOptions = [.mixWithOthers]
             try? session.setCategory(.playback, mode: .spokenAudio, options: opts)
             sessionCategoryInitialized = true
         }
