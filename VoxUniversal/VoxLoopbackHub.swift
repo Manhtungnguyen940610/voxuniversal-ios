@@ -14,7 +14,7 @@ final class VoxLoopbackHub {
     private var lastVisualSubText: String = ""
     private var inFlightVideoReq = false
     private var inFlightAudioReq = false
-    private var pendingAudioWAV: Data?
+    private var pendingAudioQueue: [Data] = []
 
     private init() {
         VoxAppState.shared.onControlModeChanged = { [weak self] in
@@ -82,12 +82,8 @@ final class VoxLoopbackHub {
 
     func pushCurrentControlModeToExtension() {
         guard let conn = activeClient else { return }
-        let modeByte: UInt8
-        if VoxAudioDuckingPlayer.shared.isActivelySpeakingOrCoolingDown {
-            modeByte = 3 // Anti-Echo Gate: mute .audioApp capture while Vietnamese TTS is playing
-        } else {
-            modeByte = UInt8(VoxAppState.shared.sourceMode.rawValue)
-        }
+        // Full-Duplex v1.3: never send mode 3 deafening! SampleHandler records 100% of audio continuously.
+        let modeByte = UInt8(VoxAppState.shared.sourceMode.rawValue)
         let pkt = Data([0x80, modeByte])
         conn.send(content: pkt, completion: .contentProcessed { _ in })
     }
@@ -164,7 +160,10 @@ final class VoxLoopbackHub {
             // True Pipelined Translation: even while AVAudioPlayer is speaking the current sentence,
             // immediately translate the flushed pre-TTS utterance on RTX 4090 so the next sentence plays with 0ms gap!
             if inFlightAudioReq {
-                pendingAudioWAV = payload
+                if pendingAudioQueue.count >= 6 {
+                    pendingAudioQueue.removeFirst()
+                }
+                pendingAudioQueue.append(payload)
                 return
             }
             inFlightAudioReq = true
@@ -181,9 +180,12 @@ final class VoxLoopbackHub {
     private func processAudioQueue(initialWAV: Data) async {
         var current: Data? = initialWAV
         while let wav = current {
-            pendingAudioWAV = nil
             await dispatchAudioUtteranceWAV(wav)
-            current = pendingAudioWAV
+            if !pendingAudioQueue.isEmpty {
+                current = pendingAudioQueue.removeFirst()
+            } else {
+                current = nil
+            }
         }
         inFlightAudioReq = false
     }

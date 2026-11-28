@@ -170,8 +170,8 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
     func enqueueDubAudio(mp3OrWavData: Data, text: String, speaker: String) {
         guard mp3OrWavData.count > 128 else { return }
         ensureKeepAliveActive()
-        if speechQueue.count >= 3 {
-            speechQueue.removeFirst(speechQueue.count - 2)
+        if speechQueue.count >= 8 {
+            speechQueue.removeFirst(speechQueue.count - 7)
         }
         speechQueue.append((mp3OrWavData, text, speaker))
 
@@ -204,12 +204,12 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
         do {
             let player = try AVAudioPlayer(data: nextItem.data)
             player.delegate = self
-            player.enableRate = true
+            // Exact 1.0000x hardware sample-rate lock so Server 65-tap FIR Digital AEC cancels our TTS by -30dB!
+            player.enableRate = false
             player.volume = 1.0
-            player.rate = !speechQueue.isEmpty ? 1.18 : 1.04
             player.prepareToPlay()
-            let effDur = max(0.30, player.duration / Double(player.rate))
-            speakingUntilUptime = ProcessInfo.processInfo.systemUptime + effDur + 0.08
+            let effDur = max(0.30, player.duration)
+            speakingUntilUptime = ProcessInfo.processInfo.systemUptime + effDur + 0.05
             activeSpeechPlayer = player
             onSpeakingStateChanged?(true)
 
