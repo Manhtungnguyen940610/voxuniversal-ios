@@ -50,9 +50,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var lastAudioVoiceAt: TimeInterval = 0
     private var sentFirstAudioDiag = false
     private var shortEMA: Float = 0.008
-    private let minSpeechSamples = 14400    // 0.90s minimum normal chunk
-    private let softSplitSamples = 28800    // 1.80s: split on any 150ms local energy dip
-    private let maxSpeechSamples = 51200    // 3.20s: guaranteed forced slice for nonstop Shorts/CS2
+    private let minSpeechSamples = 12800    // 0.80s minimum normal chunk
+    private let softSplitSamples = 22400    // 1.40s: split on any 130ms local energy dip
+    private let maxSpeechSamples = 38400    // 2.40s: snappy forced slice for real-time sync
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         ioQueue.async { [weak self] in
@@ -436,10 +436,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         let rawRMS = sqrt(rawSumSq / Float(outCount))
 
-        if !sentFirstAudioDiag && rawRMS > 0.0002 {
+        if !sentFirstAudioDiag && rawRMS > 0.0001 {
             sentFirstAudioDiag = true
             let det = "sr=\(Int(inSR)) ch=\(channels) bits=\(bitsPerChannel) flags=\(asbd.mFormatFlags) rawRMS=\(String(format: "%.4f", rawRMS)) conn=\(isConnected)"
-            postExtensionDiag(event: "first_audio_app_v14_unbreakable", detail: det)
+            postExtensionDiag(event: "first_audio_app_v15_sync_duck", detail: det)
         }
 
         ioQueue.async { [weak self] in
@@ -452,11 +452,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
 
-        if rawRMS < 0.00018 {
+        if rawRMS < 0.00008 {
             if speechActive {
                 activeSpeechPCM.append(contentsOf: samples)
                 silenceSamples += samples.count
-                if silenceSamples >= 3200 {
+                if silenceSamples >= 2880 {
                     commitUtteranceIfValid(minSamplesOverride: 9600, keepOverlap: false)
                 }
             } else {

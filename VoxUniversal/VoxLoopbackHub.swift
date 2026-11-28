@@ -160,8 +160,8 @@ final class VoxLoopbackHub {
             // True Pipelined Translation: even while AVAudioPlayer is speaking the current sentence,
             // immediately translate the flushed pre-TTS utterance on RTX 4090 so the next sentence plays with 0ms gap!
             if inFlightAudioReq {
-                if pendingAudioQueue.count >= 6 {
-                    pendingAudioQueue.removeFirst()
+                if pendingAudioQueue.count >= 2 {
+                    pendingAudioQueue.removeFirst(pendingAudioQueue.count - 1)
                 }
                 pendingAudioQueue.append(payload)
                 return

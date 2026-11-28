@@ -170,8 +170,9 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
     func enqueueDubAudio(mp3OrWavData: Data, text: String, speaker: String) {
         guard mp3OrWavData.count > 128 else { return }
         ensureKeepAliveActive()
-        if speechQueue.count >= 8 {
-            speechQueue.removeFirst(speechQueue.count - 7)
+        // Freshness Cap: never let more than 1 waiting sentence sit behind the active speaker so lag never accumulates!
+        if speechQueue.count >= 2 {
+            speechQueue.removeFirst(speechQueue.count - 1)
         }
         speechQueue.append((mp3OrWavData, text, speaker))
 
@@ -232,9 +233,10 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
 
     private func configureAudioSession(duckOthers: Bool) {
         let session = AVAudioSession.sharedInstance()
-        // Keep [.mixWithOthers] without permanent .duckOthers so YouTube's signal is never crushed (-12dB) 24/7!
+        // Duck original YouTube / TikTok / CS2 audio by -12dB (~25% bed) while our +5.5dB mastered Vietnamese dub plays on top!
+        // Safe with v1.5's unbreakable 0.00008 stream chunker (never deadlocks on ducked audio).
         if !sessionCategoryInitialized {
-            let opts: AVAudioSession.CategoryOptions = [.mixWithOthers]
+            let opts: AVAudioSession.CategoryOptions = [.mixWithOthers, .duckOthers]
             try? session.setCategory(.playback, mode: .spokenAudio, options: opts)
             sessionCategoryInitialized = true
         }
