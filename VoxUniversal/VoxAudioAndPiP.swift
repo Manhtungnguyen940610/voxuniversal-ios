@@ -13,6 +13,9 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
     private var keepAlivePlayer: AVAudioPlayer?
     private var activeSpeechPlayer: AVAudioPlayer?
     private var speechQueue: [(data: Data, text: String, speaker: String)] = []
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
+    private var gcdKeepAliveTimer: DispatchSourceTimer?
+    private var sessionCategoryInitialized = false
     private(set) var isKeepAliveRunning = false
     private(set) var speakingUntilUptime: TimeInterval = 0
     private(set) var recentSpokenTexts: [String] = []
@@ -26,21 +29,125 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
 
     private override init() {
         super.init()
+        registerLifecycleAndAudioNotifications()
+        startGCDKeepAliveWatchdog()
+    }
+
+    private func startGCDKeepAliveWatchdog() {
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
+        t.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        t.setEventHandler { [weak self] in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if VoxAppState.shared.broadcastConnected || UIApplication.shared.applicationState != .active {
+                    if self.keepAlivePlayer?.isPlaying != true {
+                        self.ensureKeepAliveActive()
+                    }
+                    if UIApplication.shared.applicationState != .active && UIApplication.shared.backgroundTimeRemaining < 22.0 {
+                        self.acquireRollingBackgroundTask()
+                    }
+                }
+            }
+        }
+        t.resume()
+        gcdKeepAliveTimer = t
+    }
+
+    private func scheduleInterruptionRecoveryRetries() {
+        for delay in [0.08, 0.30, 0.75, 1.50, 2.60] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    self.ensureKeepAliveActive()
+                    if let sp = self.activeSpeechPlayer, !sp.isPlaying {
+                        sp.play()
+                    }
+                }
+            }
+        }
+    }
+
+    private func registerLifecycleAndAudioNotifications() {
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.acquireRollingBackgroundTask()
+                self?.scheduleInterruptionRecoveryRetries()
+            }
+        }
+        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.acquireRollingBackgroundTask()
+                self?.scheduleInterruptionRecoveryRetries()
+            }
+        }
+        nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.isKeepAliveRunning = false
+                self?.keepAlivePlayer = nil
+                self?.sessionCategoryInitialized = false
+                self?.startBackgroundKeepAlive()
+            }
+        }
+        nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.acquireRollingBackgroundTask()
+                self?.scheduleInterruptionRecoveryRetries()
+            }
+        }
+        nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.acquireRollingBackgroundTask()
+                self?.scheduleInterruptionRecoveryRetries()
+            }
+        }
+    }
+
+    private func acquireRollingBackgroundTask() {
+        if bgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTask)
+            bgTask = .invalid
+        }
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "VoxUniversalAudioKeepAlive") { [weak self] in
+            Task { @MainActor in
+                guard let self = self else { return }
+                self.ensureKeepAliveActive()
+                if self.bgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(self.bgTask)
+                    self.bgTask = .invalid
+                }
+            }
+        }
     }
 
     func startBackgroundKeepAlive() {
-        guard !isKeepAliveRunning else { return }
-        configureAudioSession(duckOthers: false)
+        configureAudioSession(duckOthers: activeSpeechPlayer?.isPlaying == true)
+        if let kp = keepAlivePlayer {
+            if !kp.isPlaying {
+                kp.play()
+            }
+            isKeepAliveRunning = true
+            return
+        }
         let silentWav = Self.makeUltraQuietLoopWav()
         do {
             let player = try AVAudioPlayer(data: silentWav, fileTypeHint: AVFileType.wav.rawValue)
             player.numberOfLoops = -1
-            player.volume = 0.005
+            player.volume = 0.04
             player.prepareToPlay()
             player.play()
             keepAlivePlayer = player
             isKeepAliveRunning = true
         } catch {}
+    }
+
+    func ensureKeepAliveActive() {
+        configureAudioSession(duckOthers: activeSpeechPlayer?.isPlaying == true)
+        if keepAlivePlayer == nil {
+            startBackgroundKeepAlive()
+        } else if keepAlivePlayer?.isPlaying != true {
+            keepAlivePlayer?.play()
+        }
     }
 
     func stopBackgroundKeepAlive() {
@@ -62,10 +169,7 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
 
     func enqueueDubAudio(mp3OrWavData: Data, text: String, speaker: String) {
         guard mp3OrWavData.count > 128 else { return }
-        if !isKeepAliveRunning {
-            startBackgroundKeepAlive()
-        }
-        // Prevent snowballing: cap pending queue at 3 clips
+        ensureKeepAliveActive()
         if speechQueue.count >= 3 {
             speechQueue.removeFirst(speechQueue.count - 2)
         }
@@ -87,8 +191,9 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
     private func playNextInQueue() {
         guard !speechQueue.isEmpty else {
             activeSpeechPlayer = nil
-            speakingUntilUptime = ProcessInfo.processInfo.systemUptime + 0.42
+            speakingUntilUptime = ProcessInfo.processInfo.systemUptime + 0.38
             configureAudioSession(duckOthers: false)
+            ensureKeepAliveActive()
             onSpeakingStateChanged?(false)
             return
         }
@@ -101,15 +206,10 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
             player.delegate = self
             player.enableRate = true
             player.volume = 1.0
-            // Catch-up boost when >=1 more sentence is waiting behind this one
-            if !speechQueue.isEmpty {
-                player.rate = 1.12
-            } else {
-                player.rate = 1.0
-            }
+            player.rate = !speechQueue.isEmpty ? 1.12 : 1.0
             player.prepareToPlay()
             let effDur = max(0.35, player.duration / Double(player.rate))
-            speakingUntilUptime = ProcessInfo.processInfo.systemUptime + effDur + 0.45
+            speakingUntilUptime = ProcessInfo.processInfo.systemUptime + effDur + 0.42
             activeSpeechPlayer = player
             onSpeakingStateChanged?(true)
 
@@ -132,16 +232,21 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
 
     private func configureAudioSession(duckOthers: Bool) {
         let session = AVAudioSession.sharedInstance()
-        var opts: AVAudioSession.CategoryOptions = [.mixWithOthers]
-        if duckOthers {
-            opts.insert(.duckOthers)
+        // Never reconfigure category while in background (can fail when YouTube owns foreground audio);
+        // only setCategory once or when in foreground.
+        if !sessionCategoryInitialized || UIApplication.shared.applicationState == .active {
+            var opts: AVAudioSession.CategoryOptions = [.mixWithOthers]
+            if duckOthers && UIApplication.shared.applicationState == .active {
+                opts.insert(.duckOthers)
+            }
+            try? session.setCategory(.playback, mode: .default, options: opts)
+            sessionCategoryInitialized = true
         }
-        try? session.setCategory(.playback, mode: .default, options: opts)
         try? session.setActive(true, options: [])
     }
 
     private static func makeUltraQuietLoopWav() -> Data {
-        let count = 16000 // 1.0s @ 16kHz
+        let count = 16000
         let dataBytes = UInt32(count * 2)
         let riffSize = 36 + dataBytes
         var d = Data(capacity: Int(44 + dataBytes))
@@ -166,9 +271,10 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
         d.append("data".data(using: .ascii)!)
         var db = dataBytes.littleEndian
         withUnsafeBytes(of: &db) { d.append(contentsOf: $0) }
-        // +/- 1 LSB so iOS CoreAudio never treats stream as digital zero silence
         for i in 0..<count {
-            var sample: Int16 = (i % 2 == 0) ? 1 : -1
+            let angle = 2.0 * Double.pi * 18.0 * Double(i) / Double(count)
+            var sample = Int16(sin(angle) * 180.0)
+            if sample == 0 { sample = 2 }
             withUnsafeBytes(of: &sample) { d.append(contentsOf: $0) }
         }
         return d
@@ -266,7 +372,6 @@ final class VoxPiPSubtitleController: NSObject, AVPictureInPictureControllerDele
             let cs = CGColorSpaceCreateDeviceRGB()
             let bmpInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
             if let ctx = CGContext(data: base, width: width, height: height, bitsPerComponent: 8, bytesPerRow: bpr, space: cs, bitmapInfo: bmpInfo) {
-                // Flip into UIKit top-left coordinates
                 ctx.translateBy(x: 0, y: CGFloat(height))
                 ctx.scaleBy(x: 1.0, y: -1.0)
                 UIGraphicsPushContext(ctx)

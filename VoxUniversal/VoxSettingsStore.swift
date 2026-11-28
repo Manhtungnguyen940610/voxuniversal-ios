@@ -120,6 +120,7 @@ final class VoxAppState: ObservableObject {
     @Published var lastSubtitle: String = "Sẵn sàng lồng tiếng toàn máy trên RTX 4090"
     @Published var lastSpeaker: String = "VoxUniversal"
     @Published var spokenCount: Int = 0
+    @Published var receivedAudioChunks: Int = 0
     @Published var showPairSheet: Bool = false
 
     let availableFemaleVoices = ["Ngọc Huyền", "Đoan Trang", "Thục Đoan"]

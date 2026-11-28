@@ -196,7 +196,7 @@ struct VoxSystemWideTabView: View {
                         HStack {
                             Text("Giọng: \(appState.lastSpeaker)")
                             Spacer()
-                            Text("Đã đọc: \(appState.spokenCount) câu")
+                            Text("Thu âm: \(appState.receivedAudioChunks) • Đã đọc: \(appState.spokenCount) câu")
                         }
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.gray)
@@ -336,7 +336,7 @@ struct VoxSystemWideTabView: View {
                 .padding(14)
             }
             .background(Color(red: 0.03, green: 0.05, blue: 0.09).ignoresSafeArea())
-            .navigationTitle("VoxUniversal AI")
+            .navigationTitle("VoxUniversal AI v1.1")
             .navigationBarTitleDisplayMode(.inline)
         }
     }

@@ -9,11 +9,11 @@ import Network
 import ReplayKit
 import UIKit
 
-/// ReplayKit Broadcast Upload Extension (< 15 MB RSS, Zero App-Group Entitlement for Signulous Wildcard compatibility).
+/// ReplayKit Broadcast Upload Extension (< 15 MB RSS, Zero App-Group Entitlement for Wildcard compatibility).
 /// Connects over 127.0.0.1:49877 TCP loopback to VoxUniversal Host App, streaming:
-///   - 0x01: Tight 640px JPEG crop of bottom 28% subtitle band ONLY when glyph signature changes & stabilizes
-///   - 0x02: 16kHz 16-bit mono RIFF WAV utterance sliced by RMS VAD from .audioApp (when Hybrid 1.5s fallback or Audio-Only)
-///   - 0x03: Heartbeat every 1.2s (receives 0x80 control byte: 0=hybrid, 1=audioOnly, 2=subOnly, 3=muteAudioDuringTTS)
+///   - 0x01: Tight 640px JPEG crop of bottom subtitle band when glyph signature changes & stabilizes
+///   - 0x02: 16kHz 16-bit mono RIFF WAV utterance sliced by adaptive VAD from .audioApp
+///   - 0x03: Heartbeat every 1.0s (receives 0x80 control byte: 0=hybrid, 1=audioOnly, 2=subOnly, 3=muteAudioDuringTTS)
 final class SampleHandler: RPBroadcastSampleHandler {
 
     private let ioQueue = DispatchQueue(label: "xyz.tonytk.vox.broadcast.io", qos: .userInteractive)
@@ -30,30 +30,50 @@ final class SampleHandler: RPBroadcastSampleHandler {
     // Control mode pushed from Host App over 127.0.0.1: 0=hybrid, 1=audioOnly, 2=subOnly, 3=muteAudioDuringTTS
     private var controlMode: UInt8 = 0
 
-    // Video OCR state (throttled to ~3.2 fps)
+    // Video OCR state (throttled to ~3.3 fps)
     private var lastVideoSampleTime: TimeInterval = 0
-    private var lastVisualSubtitleAt: TimeInterval = 0
     private var lastSentCropAt: TimeInterval = 0
     private var prevSig = [UInt8](repeating: 0, count: 96 * 24)
+    private var lastSentSig = [UInt8](repeating: 0, count: 96 * 24)
     private var hasPrevSig = false
-    private var stableVideoTicks = 0
+    private var hasLastSentSig = false
 
-    // Audio VAD state (16kHz mono Int16)
+    // Audio VAD state (16kHz mono Int16) — tuned for YouTube / TikTok with background music
     private let targetSR: Double = 16000.0
     private var preRollRing = [Int16]()
-    private let maxPreRollSamples = 3200 // 200ms @ 16kHz
+    private let maxPreRollSamples = 3200    // 200ms pre-roll @ 16kHz
     private var activeSpeechPCM = [Int16]()
     private var speechActive = false
     private var silenceSamples = 0
-    private let silenceCommitSamples = 4800 // 300ms silence commits utterance
-    private let minSpeechSamples = 5600     // 350ms minimum valid utterance
-    private let maxSpeechSamples = 92800    // 5.8s max chunk before forced split
+    private var lastAudioVoiceAt: TimeInterval = 0
+    private var sentFirstAudioDiag = false
+    private var peakUtteranceRMS: Float = 0.02
+    private var noiseFloorRMS: Float = 0.008
+    private let silenceCommitSamples = 2560 // 160ms dip commits utterance
+    private let minSpeechSamples = 3600     // 225ms minimum valid utterance
+    private let softSplitSamples = 25600    // 1.6s: commit on any brief pause
+    private let maxSpeechSamples = 38400    // 2.4s: forced commit for nonstop YouTube talkers
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         ioQueue.async { [weak self] in
             self?.resetVAD()
             self?.ensureLoopbackConnected(force: true)
+            self?.postExtensionDiag(event: "broadcast_started", detail: "connected=\(self?.isConnected ?? false)")
         }
+    }
+
+    private func postExtensionDiag(event: String, detail: String) {
+        guard let u = URL(string: "https://giaitri.tonytk.xyz/api/vox/bridge-dub") else { return }
+        var req = URLRequest(url: u)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 4
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "type": "ext_diag",
+            "event": event,
+            "detail": detail,
+        ])
+        URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
     }
 
     override func broadcastPaused() {
@@ -98,13 +118,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func ensureLoopbackConnected(force: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
         if isConnected && !force {
-            if now - lastHeartbeatSent >= 1.2 {
+            if now - lastHeartbeatSent >= 1.0 {
                 lastHeartbeatSent = now
                 sendFrame(type: 0x03, payload: Data([controlMode]))
             }
             return
         }
-        if !force && (now - lastConnectAttempt) < 1.0 { return }
+        if !force && (now - lastConnectAttempt) < 0.75 { return }
         lastConnectAttempt = now
 
         connection?.cancel()
@@ -137,11 +157,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
         conn.receive(minimumIncompleteLength: 2, maximumLength: 16) { [weak self] data, _, isComplete, error in
             guard let self = self else { return }
             if let d = data, d.count >= 2 {
-                // Packet [0x80, modeByte]
                 if d[d.startIndex] == 0x80 {
                     let newMode = d[d.startIndex + 1]
                     if newMode == 3 && self.controlMode != 3 {
-                        // Host App started speaking Vietnamese TTS -> wipe VAD immediately so 0% echo leaks!
+                        // Host App started speaking Vietnamese TTS -> wipe VAD immediately so 0% echo leaks
                         self.resetVAD()
                     }
                     self.controlMode = newMode
@@ -171,17 +190,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
         })
     }
 
-    // MARK: - Video Subtitle Strip Detector (< 0.5ms 96x24 Luma Signature)
+    // MARK: - Video Subtitle Strip Detector
 
     private func handleVideoBuffer(_ sampleBuffer: CMSampleBuffer) {
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastVideoSampleTime < 0.30 { return }
+        if now - lastVideoSampleTime < 0.28 { return }
         lastVideoSampleTime = now
 
         ioQueue.async { [weak self] in
             self?.ensureLoopbackConnected(force: false)
         }
-        if controlMode == 1 { return } // audioOnly mode skips video OCR completely
+        if controlMode == 1 || controlMode == 3 { return }
+        // In Hybrid mode (0), yield to .audioApp while voice audio is active so we never OCR YouTube comments/UI
+        if controlMode == 0 && (now - lastAudioVoiceAt) < 2.8 { return }
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         var ciImage = CIImage(cvPixelBuffer: pixelBuffer)
@@ -194,17 +215,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let ext = ciImage.extent
         guard ext.width >= 160, ext.height >= 160 else { return }
 
-        // Bottom 28% subtitle band (central 88% width)
+        // Focused bottom subtitle strip (3%..23% height from bottom, central 86% width)
         let cropRect = CGRect(
-            x: ext.origin.x + ext.width * 0.06,
-            y: ext.origin.y + ext.height * 0.03, // CIImage origin is bottom-left!
-            width: ext.width * 0.88,
-            height: ext.height * 0.27
+            x: ext.origin.x + ext.width * 0.07,
+            y: ext.origin.y + ext.height * 0.03,
+            width: ext.width * 0.86,
+            height: ext.height * 0.20
         ).integral
 
         let croppedCI = ciImage.cropped(to: cropRect)
 
-        // Render tiny 96x24 RGBA signature buffer to detect crisp white/yellow outlined glyphs
         let sigW = 96
         let sigH = 24
         var rgba = [UInt8](repeating: 0, count: sigW * sigH * 4)
@@ -235,7 +255,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 let lum = (77 * r + 150 * g + 29 * b) >> 8
                 let mx = max(r, max(g, b))
                 let mn = min(r, min(g, b))
-                let isWhite = (lum >= 135 && (mx - mn) <= 42)
+                let isWhite = (lum >= 140 && (mx - mn) <= 44)
                 let isYellow = (r >= 175 && g >= 155 && b <= 98 && (r - b) >= 80)
                 if !isWhite && !isYellow { continue }
 
@@ -243,41 +263,26 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 let pRight = (idx + 1) * 4
                 let lumL = (77 * Int(rgba[pLeft]) + 150 * Int(rgba[pLeft + 1]) + 29 * Int(rgba[pLeft + 2])) >> 8
                 let lumR = (77 * Int(rgba[pRight]) + 150 * Int(rgba[pRight + 1]) + 29 * Int(rgba[pRight + 2])) >> 8
-                if max(abs(lum - lumL), abs(lum - lumR)) >= 32 && min(lumL, lumR) <= 96 {
+                if max(abs(lum - lumL), abs(lum - lumR)) >= 34 && min(lumL, lumR) <= 95 {
                     curSig[idx] = 1
                     hits += 1
                 }
             }
         }
 
-        if hits < 9 || hits > 850 {
+        if hits < 10 || hits > 720 {
             hasPrevSig = false
-            stableVideoTicks = 0
             return
         }
 
-        ioQueue.async { [weak self] in
-            self?.lastVisualSubtitleAt = now
-        }
-
         if hasPrevSig {
-            var inter = 0
-            var uni = 0
-            for i in 0..<curSig.count {
-                if curSig[i] == 1 || prevSig[i] == 1 {
-                    uni += 1
-                    if curSig[i] == 1 && prevSig[i] == 1 { inter += 1 }
-                }
-            }
-            let iou = uni > 0 ? Double(inter) / Double(uni) : 1.0
-            if iou >= 0.66 {
-                stableVideoTicks += 1
-            } else {
-                stableVideoTicks = 0
-            }
-
-            if stableVideoTicks == 1 && (now - lastSentCropAt) >= 0.42 {
+            let iouPrev = Self.computeIoU(curSig, prevSig)
+            let iouSent = hasLastSentSig ? Self.computeIoU(curSig, lastSentSig) : 0.0
+            if iouPrev >= 0.46 && iouSent < 0.72 && (now - lastSentCropAt) >= 0.52 {
                 lastSentCropAt = now
+                lastSentSig = curSig
+                hasLastSentSig = true
+
                 let targetW: CGFloat = min(680.0, cropRect.width)
                 let outScale = targetW / cropRect.width
                 let targetH: CGFloat = max(64.0, round(cropRect.height * outScale))
@@ -298,15 +303,27 @@ final class SampleHandler: RPBroadcastSampleHandler {
         hasPrevSig = true
     }
 
-    // MARK: - Clean .audioApp PCM Extractor + 16kHz Mono VAD
+    private static func computeIoU(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        var inter = 0
+        var uni = 0
+        for i in 0..<min(a.count, b.count) {
+            if a[i] == 1 || b[i] == 1 {
+                uni += 1
+                if a[i] == 1 && b[i] == 1 { inter += 1 }
+            }
+        }
+        return uni > 0 ? Double(inter) / Double(uni) : 1.0
+    }
+
+    // MARK: - Direct CMBlockBuffer .audioApp PCM Extractor + Adaptive 16kHz Mono VAD
 
     private func handleAppAudioBuffer(_ sampleBuffer: CMSampleBuffer) {
+        ioQueue.async { [weak self] in
+            self?.ensureLoopbackConnected(force: false)
+        }
         let mode = controlMode
-        // Skip if Sub-Only (2) or Host App is actively speaking Vietnamese TTS (3 = Anti-Echo Gate!)
+        // Skip ONLY if Sub-Only (2) or Host App is actively speaking Vietnamese TTS (3 = Anti-Echo Gate)
         if mode == 2 || mode == 3 { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        // In Hybrid mode (0), yield to visual OCR while subtitles were seen within the last 1.6s
-        if mode == 0 && (now - lastVisualSubtitleAt) < 1.6 { return }
 
         guard let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc) else { return }
@@ -314,73 +331,93 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let inSR = asbd.mSampleRate
         guard inSR >= 8000 else { return }
 
+        guard let blockBuf = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        let totalBytes = CMBlockBufferGetDataLength(blockBuf)
+        guard totalBytes >= 4, totalBytes <= 1_048_576 else { return }
+
+        var rawBytes = [UInt8](repeating: 0, count: totalBytes)
+        let copyStatus = rawBytes.withUnsafeMutableBytes { dst -> OSStatus in
+            guard let base = dst.baseAddress else { return -1 }
+            return CMBlockBufferCopyDataBytes(blockBuf, atOffset: 0, dataLength: totalBytes, destination: base)
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return }
+
         let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
         let isBigEndian = (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0
         let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
         let channels = max(1, Int(asbd.mChannelsPerFrame))
-
-        var blockBuffer: CMBlockBuffer?
-        let listSize = MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.size * max(0, channels - 1)
-        let rawListPtr = UnsafeMutableRawPointer.allocate(byteCount: listSize, alignment: MemoryLayout<AudioBufferList>.alignment)
-        defer { rawListPtr.deallocate() }
-        let ablPtr = rawListPtr.bindMemory(to: AudioBufferList.self, capacity: 1)
-
-        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer,
-            bufferListSizeNeededOut: nil,
-            bufferListOut: ablPtr,
-            bufferListSize: listSize,
-            blockBufferAllocator: nil,
-            blockBufferMemoryAllocator: nil,
-            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-            blockBufferOut: &blockBuffer
-        )
-        guard status == noErr else { return }
-
-        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
-        guard let firstBuf = buffers.first, let mData = firstBuf.mData, firstBuf.mDataByteSize > 0 else { return }
+        let bitsPerChannel = Int(asbd.mBitsPerChannel)
 
         var monoFloat = [Float]()
-        if isFloat {
-            let totalFloats = Int(firstBuf.mDataByteSize) / MemoryLayout<Float>.size
-            let frames = isNonInterleaved ? totalFloats : (totalFloats / channels)
+
+        if isFloat || bitsPerChannel == 32 {
+            let totalSamples = totalBytes / 4
+            let frames = totalSamples / channels
             guard frames > 0 else { return }
             monoFloat.reserveCapacity(frames)
-            if isNonInterleaved {
-                let ch0 = mData.assumingMemoryBound(to: UInt32.self)
-                for i in 0..<frames {
-                    let bits = isBigEndian ? UInt32(bigEndian: ch0[i]) : ch0[i]
-                    monoFloat.append(Float(bitPattern: bits))
+
+            @inline(__always)
+            func readFloat(at sampleIdx: Int) -> Float {
+                let b = sampleIdx * 4
+                let u32: UInt32
+                if isBigEndian {
+                    u32 = (UInt32(rawBytes[b]) << 24) | (UInt32(rawBytes[b + 1]) << 16) | (UInt32(rawBytes[b + 2]) << 8) | UInt32(rawBytes[b + 3])
+                } else {
+                    u32 = UInt32(rawBytes[b]) | (UInt32(rawBytes[b + 1]) << 8) | (UInt32(rawBytes[b + 2]) << 16) | (UInt32(rawBytes[b + 3]) << 24)
                 }
-            } else {
-                let ptr = mData.assumingMemoryBound(to: UInt32.self)
+                let f = Float(bitPattern: u32)
+                return f.isFinite ? f : 0.0
+            }
+
+            if isNonInterleaved {
                 for f in 0..<frames {
                     var sum: Float = 0
                     for c in 0..<channels {
-                        let bits = isBigEndian ? UInt32(bigEndian: ptr[f * channels + c]) : ptr[f * channels + c]
-                        sum += Float(bitPattern: bits)
+                        sum += readFloat(at: c * frames + f)
+                    }
+                    monoFloat.append(sum / Float(channels))
+                }
+            } else {
+                for f in 0..<frames {
+                    var sum: Float = 0
+                    for c in 0..<channels {
+                        sum += readFloat(at: f * channels + c)
                     }
                     monoFloat.append(sum / Float(channels))
                 }
             }
         } else {
-            // 16-bit Signed Integer PCM (ReplayKit default on iOS is often Big-Endian Int16!)
-            let totalInt16 = Int(firstBuf.mDataByteSize) / MemoryLayout<Int16>.size
-            let frames = isNonInterleaved ? totalInt16 : (totalInt16 / channels)
+            // 16-bit Signed Integer PCM (ReplayKit default on iOS/iPadOS is Big-Endian Signed Int16)
+            let totalSamples = totalBytes / 2
+            let frames = totalSamples / channels
             guard frames > 0 else { return }
             monoFloat.reserveCapacity(frames)
-            let ptr = mData.assumingMemoryBound(to: Int16.self)
+
+            @inline(__always)
+            func readInt16Float(at sampleIdx: Int) -> Float {
+                let b = sampleIdx * 2
+                let u16: UInt16
+                if isBigEndian {
+                    u16 = (UInt16(rawBytes[b]) << 8) | UInt16(rawBytes[b + 1])
+                } else {
+                    u16 = UInt16(rawBytes[b]) | (UInt16(rawBytes[b + 1]) << 8)
+                }
+                return Float(Int16(bitPattern: u16)) / 32768.0
+            }
+
             if isNonInterleaved {
-                for i in 0..<frames {
-                    let s = isBigEndian ? Int16(bigEndian: ptr[i]) : ptr[i]
-                    monoFloat.append(Float(s) / 32768.0)
+                for f in 0..<frames {
+                    var sum: Float = 0
+                    for c in 0..<channels {
+                        sum += readInt16Float(at: c * frames + f)
+                    }
+                    monoFloat.append(sum / Float(channels))
                 }
             } else {
                 for f in 0..<frames {
                     var sum: Float = 0
                     for c in 0..<channels {
-                        let s = isBigEndian ? Int16(bigEndian: ptr[f * channels + c]) : ptr[f * channels + c]
-                        sum += Float(s) / 32768.0
+                        sum += readInt16Float(at: f * channels + c)
                     }
                     monoFloat.append(sum / Float(channels))
                 }
@@ -401,6 +438,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         let rms = sqrt(sumSq / Float(outCount))
 
+        if !sentFirstAudioDiag && rms > 0.002 {
+            sentFirstAudioDiag = true
+            let det = "sr=\(Int(inSR)) ch=\(channels) bits=\(bitsPerChannel) flags=\(asbd.mFormatFlags) bytes=\(totalBytes) rms=\(String(format: "%.4f", rms)) conn=\(isConnected)"
+            postExtensionDiag(event: "first_audio_app", detail: det)
+        }
+
         ioQueue.async { [weak self] in
             self?.pushVADChunk(pcm16k, rms: rms)
         }
@@ -411,12 +454,27 @@ final class SampleHandler: RPBroadcastSampleHandler {
             resetVAD()
             return
         }
-        let isVoice = rms >= 0.013
+
+        // Track adaptive background music / ambient floor
+        if rms < noiseFloorRMS {
+            noiseFloorRMS = noiseFloorRMS * 0.85 + rms * 0.15
+        } else {
+            noiseFloorRMS = min(0.035, noiseFloorRMS * 0.995 + rms * 0.005)
+        }
+
+        let startThreshold = max(0.009, min(0.042, noiseFloorRMS * 1.65))
+        let keepThreshold = max(0.008, startThreshold * 0.78, speechActive ? (peakUtteranceRMS * 0.24) : 0.008)
+        let isVoice = speechActive ? (rms >= keepThreshold) : (rms >= startThreshold)
+
         if isVoice {
+            lastAudioVoiceAt = ProcessInfo.processInfo.systemUptime
             if !speechActive {
                 speechActive = true
+                peakUtteranceRMS = max(rms, 0.015)
                 activeSpeechPCM.removeAll(keepingCapacity: true)
                 activeSpeechPCM.append(contentsOf: preRollRing)
+            } else if rms > peakUtteranceRMS {
+                peakUtteranceRMS = rms
             }
             activeSpeechPCM.append(contentsOf: samples)
             silenceSamples = 0
@@ -427,7 +485,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
             if speechActive {
                 activeSpeechPCM.append(contentsOf: samples)
                 silenceSamples += samples.count
-                if silenceSamples >= silenceCommitSamples {
+                // Commit faster (after 110ms dip) once utterance already has >= 1.8s of speech
+                let reqSilence = (activeSpeechPCM.count >= softSplitSamples) ? 1760 : silenceCommitSamples
+                if silenceSamples >= reqSilence {
                     commitUtteranceIfValid()
                 }
             } else {
@@ -449,6 +509,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func resetVAD() {
         speechActive = false
         silenceSamples = 0
+        peakUtteranceRMS = 0.02
         activeSpeechPCM.removeAll(keepingCapacity: true)
         preRollRing.removeAll(keepingCapacity: true)
     }
