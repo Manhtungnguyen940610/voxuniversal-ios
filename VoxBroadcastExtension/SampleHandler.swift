@@ -38,11 +38,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var hasPrevSig = false
     private var hasLastSentSig = false
 
-    // Unbreakable Full-Duplex Stream Chunker (16kHz mono Int16, 1.0x linear gain for -30dB Server Digital AEC)
-    // Guaranteed to emit 1.8s-3.2s chunks whenever ANY non-zero app audio (rawRMS >= 0.00018) is playing!
+    // Valley-Seeking 20ms Micro-Frame Breath-Boundary Chunker v2.0 (16kHz mono Int16, 1.0x linear gain for -30dB Server Digital AEC)
+    // Eliminates mid-word consonant slicing (d-brand, control-ler) and emits smooth 2.4s-3.8s complete phrases!
     private let targetSR: Double = 16000.0
+    private let microFrameSamples = 320     // Exact 20ms micro-frame @ 16kHz
+    private var frameCarry = [Int16]()
     private var preRollRing = [Int16]()
-    private let maxPreRollSamples = 3200    // 200ms pre-roll @ 16kHz
+    private let maxPreRollSamples = 4000    // 250ms pre-roll @ 16kHz
     private var activeSpeechPCM = [Int16]()
     private var speechActive = false
     private var dipSamples = 0
@@ -50,9 +52,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var lastAudioVoiceAt: TimeInterval = 0
     private var sentFirstAudioDiag = false
     private var shortEMA: Float = 0.008
-    private let minSpeechSamples = 12800    // 0.80s minimum normal chunk
-    private let softSplitSamples = 22400    // 1.40s: split on any 130ms local energy dip
-    private let maxSpeechSamples = 38400    // 2.40s: snappy forced slice for real-time sync
+    private let minSpeechSamples = 17600    // 1.10s minimum normal chunk
+    private let softSplitSamples = 38400    // 2.40s: split ONLY on a true >=240ms inter-clause breath pause
+    private let maxSpeechSamples = 60800    // 3.80s: valley-seeking inter-word cut + 300ms safety overlap
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         ioQueue.async { [weak self] in
@@ -439,28 +441,46 @@ final class SampleHandler: RPBroadcastSampleHandler {
         if !sentFirstAudioDiag && rawRMS > 0.0001 {
             sentFirstAudioDiag = true
             let det = "sr=\(Int(inSR)) ch=\(channels) bits=\(bitsPerChannel) flags=\(asbd.mFormatFlags) rawRMS=\(String(format: "%.4f", rawRMS)) conn=\(isConnected)"
-            postExtensionDiag(event: "first_audio_app_v15_sync_duck", detail: det)
+            postExtensionDiag(event: "first_audio_app_v20_valley_smooth", detail: det)
         }
 
         ioQueue.async { [weak self] in
-            self?.pushStreamChunk(pcm16k, rawRMS: rawRMS)
+            self?.pushStreamChunk(pcm16k)
         }
     }
 
-    private func pushStreamChunk(_ samples: [Int16], rawRMS: Float) {
+    private func pushStreamChunk(_ samples: [Int16]) {
         if controlMode == 2 {
             return
         }
+        frameCarry.append(contentsOf: samples)
+        var offset = 0
+        while offset + microFrameSamples <= frameCarry.count {
+            let frame = Array(frameCarry[offset ..< (offset + microFrameSamples)])
+            offset += microFrameSamples
+            var sumSq: Float = 0
+            for s in frame {
+                let f = Float(s) / 32768.0
+                sumSq += f * f
+            }
+            let frameRMS = sqrt(sumSq / Float(microFrameSamples))
+            processMicroFrame(frame, frameRMS: frameRMS)
+        }
+        if offset > 0 {
+            frameCarry.removeFirst(offset)
+        }
+    }
 
-        if rawRMS < 0.00008 {
+    private func processMicroFrame(_ frame: [Int16], frameRMS: Float) {
+        if frameRMS < 0.00010 {
             if speechActive {
-                activeSpeechPCM.append(contentsOf: samples)
-                silenceSamples += samples.count
-                if silenceSamples >= 2880 {
-                    commitUtteranceIfValid(minSamplesOverride: 9600, keepOverlap: false)
+                activeSpeechPCM.append(contentsOf: frame)
+                silenceSamples += frame.count
+                if silenceSamples >= 5120 {
+                    commitUtteranceIfValid(minSamplesOverride: 14400, keepOverlapSamples: 0)
                 }
             } else {
-                preRollRing.append(contentsOf: samples)
+                preRollRing.append(contentsOf: frame)
                 if preRollRing.count > maxPreRollSamples {
                     preRollRing.removeFirst(preRollRing.count - maxPreRollSamples)
                 }
@@ -470,22 +490,27 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         lastAudioVoiceAt = ProcessInfo.processInfo.systemUptime
         silenceSamples = 0
-        shortEMA = shortEMA * 0.88 + rawRMS * 0.12
+        if frameRMS >= shortEMA * 0.30 {
+            shortEMA = shortEMA * 0.94 + frameRMS * 0.06
+        } else {
+            shortEMA = max(0.0006, shortEMA * 0.992)
+        }
 
         if !speechActive {
             speechActive = true
             dipSamples = 0
             activeSpeechPCM.removeAll(keepingCapacity: true)
             activeSpeechPCM.append(contentsOf: preRollRing)
+            preRollRing.removeAll(keepingCapacity: true)
         }
 
-        activeSpeechPCM.append(contentsOf: samples)
+        activeSpeechPCM.append(contentsOf: frame)
 
         if activeSpeechPCM.count >= softSplitSamples {
-            if rawRMS < shortEMA * 0.48 {
-                dipSamples += samples.count
-                if dipSamples >= 2240 {
-                    commitUtteranceIfValid(minSamplesOverride: minSpeechSamples, keepOverlap: false)
+            if frameRMS < shortEMA * 0.25 {
+                dipSamples += frame.count
+                if dipSamples >= 3840 {
+                    commitUtteranceIfValid(minSamplesOverride: minSpeechSamples, keepOverlapSamples: 2400)
                     return
                 }
             } else {
@@ -494,33 +519,76 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
 
         if activeSpeechPCM.count >= maxSpeechSamples {
-            commitUtteranceIfValid(minSamplesOverride: minSpeechSamples, keepOverlap: true)
+            commitValleyAlignedMaxSlice()
         }
     }
 
-    private func commitUtteranceIfValid(minSamplesOverride: Int? = nil, keepOverlap: Bool = false) {
-        let minReq = minSamplesOverride ?? minSpeechSamples
-        guard speechActive, activeSpeechPCM.count >= minReq else {
+    private func commitValleyAlignedMaxSlice() {
+        let total = activeSpeechPCM.count
+        guard speechActive, total >= minSpeechSamples else {
             resetVAD()
             return
         }
+        let winLen = 640
+        let stepLen = 320
+        let searchStart = max(minSpeechSamples, total - 11200)
+        var bestCut = total
+        var minEnergy = Float.greatestFiniteMagnitude
+
+        if searchStart + winLen <= total {
+            var idx = searchStart
+            while idx + winLen <= total {
+                var e: Float = 0
+                for j in idx ..< (idx + winLen) {
+                    let v = Float(activeSpeechPCM[j]) / 32768.0
+                    e += v * v
+                }
+                if e <= minEnergy {
+                    minEnergy = e
+                    bestCut = idx + (winLen / 2)
+                }
+                idx += stepLen
+            }
+        }
+
+        let emitSlice = Array(activeSpeechPCM[0 ..< bestCut])
+        let carryStart = max(0, bestCut - 4800)
+        let remainder = Array(activeSpeechPCM[carryStart ..< total])
+        let wavData = Self.encodeRIFFWav16kMono(emitSlice)
+
+        dipSamples = 0
+        silenceSamples = 0
+        speechActive = !remainder.isEmpty
+        activeSpeechPCM = remainder
+        sendFrame(type: 0x02, payload: wavData)
+    }
+
+    private func commitUtteranceIfValid(minSamplesOverride: Int? = nil, keepOverlapSamples: Int = 0) {
+        let minReq = minSamplesOverride ?? minSpeechSamples
+        guard speechActive, activeSpeechPCM.count >= minReq else {
+            resetVAD(clearCarry: false)
+            return
+        }
         let wavData = Self.encodeRIFFWav16kMono(activeSpeechPCM)
-        let tailOverlap: [Int16] = (keepOverlap && activeSpeechPCM.count > 2400)
-            ? Array(activeSpeechPCM.suffix(2400))
+        let tailOverlap: [Int16] = (keepOverlapSamples > 0 && activeSpeechPCM.count > keepOverlapSamples)
+            ? Array(activeSpeechPCM.suffix(keepOverlapSamples))
             : []
-        resetVAD()
+        resetVAD(clearCarry: false)
         if !tailOverlap.isEmpty {
             preRollRing.append(contentsOf: tailOverlap)
         }
         sendFrame(type: 0x02, payload: wavData)
     }
 
-    private func resetVAD() {
+    private func resetVAD(clearCarry: Bool = true) {
         speechActive = false
         dipSamples = 0
         silenceSamples = 0
         activeSpeechPCM.removeAll(keepingCapacity: true)
         preRollRing.removeAll(keepingCapacity: true)
+        if clearCarry {
+            frameCarry.removeAll(keepingCapacity: true)
+        }
     }
 
     private static func encodeRIFFWav16kMono(_ pcm: [Int16]) -> Data {

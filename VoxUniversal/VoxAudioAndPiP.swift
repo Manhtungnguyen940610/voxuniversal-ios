@@ -170,9 +170,9 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
     func enqueueDubAudio(mp3OrWavData: Data, text: String, speaker: String) {
         guard mp3OrWavData.count > 128 else { return }
         ensureKeepAliveActive()
-        // Freshness Cap: never let more than 1 waiting sentence sit behind the active speaker so lag never accumulates!
-        if speechQueue.count >= 2 {
-            speechQueue.removeFirst(speechQueue.count - 1)
+        // Smooth Narrative Buffer: allow up to 2 full sentences waiting behind the active speaker so stitched thoughts never drop!
+        if speechQueue.count >= 3 {
+            speechQueue.removeFirst(speechQueue.count - 2)
         }
         speechQueue.append((mp3OrWavData, text, speaker))
 

@@ -336,7 +336,7 @@ struct VoxSystemWideTabView: View {
                 .padding(14)
             }
             .background(Color(red: 0.03, green: 0.05, blue: 0.09).ignoresSafeArea())
-            .navigationTitle("VoxUniversal AI v1.5")
+            .navigationTitle("VoxUniversal AI v2.0")
             .navigationBarTitleDisplayMode(.inline)
         }
     }

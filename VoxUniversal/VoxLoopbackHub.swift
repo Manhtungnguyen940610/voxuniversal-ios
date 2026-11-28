@@ -160,8 +160,8 @@ final class VoxLoopbackHub {
             // True Pipelined Translation: even while AVAudioPlayer is speaking the current sentence,
             // immediately translate the flushed pre-TTS utterance on RTX 4090 so the next sentence plays with 0ms gap!
             if inFlightAudioReq {
-                if pendingAudioQueue.count >= 2 {
-                    pendingAudioQueue.removeFirst(pendingAudioQueue.count - 1)
+                if pendingAudioQueue.count >= 3 {
+                    pendingAudioQueue.removeFirst(pendingAudioQueue.count - 2)
                 }
                 pendingAudioQueue.append(payload)
                 return
@@ -221,6 +221,7 @@ final class VoxLoopbackHub {
             "format": "wav",
             "out_format": "mp3",
             "app_kind": "cinema",
+            "profile": "ios_universal_live",
             "voice_id": st.femaleVoice,
             "female_voice_id": st.femaleVoice,
             "male_voice_id": st.maleVoice,
