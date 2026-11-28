@@ -1,0 +1,50 @@
+name: VoxUniversal
+options:
+  bundleIdPrefix: xyz.tonytk
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: NO
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+    DEVELOPMENT_TEAM: ""
+
+targets:
+  VoxUniversal:
+    type: application
+    platform: iOS
+    sources:
+      - path: VoxUniversal
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: xyz.tonytk.voxuniversal
+        INFOPLIST_FILE: VoxUniversal/Info.plist
+        PRODUCT_NAME: VoxUniversal
+        ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: NO
+    dependencies:
+      - target: VoxBroadcastExtension
+        embed: true
+
+  VoxBroadcastExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: VoxBroadcastExtension
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: xyz.tonytk.voxuniversal.broadcast
+        INFOPLIST_FILE: VoxBroadcastExtension/Info.plist
+        PRODUCT_NAME: VoxBroadcastExtension
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"

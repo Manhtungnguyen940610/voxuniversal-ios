@@ -1,0 +1,122 @@
+name: Build VoxUniversal Unsigned IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Generate Xcode Project via XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen generate
+
+      - name: Build Release ARM64 App & ReplayKit Broadcast Extension
+        run: |
+          xcodebuild \
+            -project VoxUniversal.xcodeproj \
+            -scheme VoxUniversal \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            clean build
+
+      - name: Inject Crisp App Icons & Package Signulous-Ready IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/VoxUniversal.app"
+          test -d "$APP_PATH"
+          test -d "$APP_PATH/PlugIns/VoxBroadcastExtension.appex"
+
+          rm -rf Payload VoxUniversal.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/VoxUniversal.app
+
+          swift - << 'EOF'
+          import AppKit
+          func renderIcon(size: Int, path: String) {
+              let rep = NSBitmapImageRep(
+                  bitmapDataPlanes: nil,
+                  pixelsWide: size,
+                  pixelsHigh: size,
+                  bitsPerSample: 8,
+                  samplesPerPixel: 4,
+                  hasAlpha: true,
+                  isPlanar: false,
+                  colorSpaceName: .deviceRGB,
+                  bytesPerRow: 0,
+                  bitsPerPixel: 0
+              )!
+              NSGraphicsContext.saveGraphicsState()
+              NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+              let rect = NSRect(x: 0, y: 0, width: size, height: size)
+              let grad = NSGradient(colors: [
+                  NSColor(calibratedRed: 0.04, green: 0.14, blue: 0.18, alpha: 1.0),
+                  NSColor(calibratedRed: 0.03, green: 0.06, blue: 0.11, alpha: 1.0)
+              ])!
+              grad.draw(in: rect, angle: -45)
+              let ring = NSBezierPath(ovalIn: rect.insetBy(dx: CGFloat(size) * 0.12, dy: CGFloat(size) * 0.12))
+              NSColor(calibratedRed: 0.06, green: 0.73, blue: 0.51, alpha: 1.0).setStroke()
+              ring.lineWidth = CGFloat(size) * 0.055
+              ring.stroke()
+              let p = NSMutableParagraphStyle()
+              p.alignment = .center
+              let attrs: [NSAttributedString.Key: Any] = [
+                  .font: NSFont.systemFont(ofSize: CGFloat(size) * 0.27, weight: .black),
+                  .foregroundColor: NSColor(calibratedRed: 0.43, green: 0.94, blue: 0.76, alpha: 1.0),
+                  .paragraphStyle: p
+              ]
+              NSString(string: "VOX").draw(in: NSRect(x: 0, y: CGFloat(size) * 0.34, width: CGFloat(size), height: CGFloat(size) * 0.36), withAttributes: attrs)
+              NSGraphicsContext.restoreGraphicsState()
+              let png = rep.representation(using: .png, properties: [:])!
+              try! png.write(to: URL(fileURLWithPath: path))
+          }
+          renderIcon(size: 120, path: "Payload/VoxUniversal.app/AppIcon60x60@2x.png")
+          renderIcon(size: 180, path: "Payload/VoxUniversal.app/AppIcon60x60@3x.png")
+          renderIcon(size: 152, path: "Payload/VoxUniversal.app/AppIcon76x76@2x~ipad.png")
+          renderIcon(size: 167, path: "Payload/VoxUniversal.app/AppIcon83.5x83.5@2x~ipad.png")
+          EOF
+
+          for PLIST in "Payload/VoxUniversal.app/Info.plist" "Payload/VoxUniversal.app/Info.plist"; do
+            /usr/libexec/PlistBuddy -c "Delete :CFBundleIcons" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons dict" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon dict" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Delete :CFBundleIcons~ipad" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons~ipad dict" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon dict" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles array" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon76x76" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:1 string AppIcon83.5x83.5" "$PLIST"
+            break
+          done
+
+          # Zero-entitlement ad-hoc signature (inner PlugIn first, outer App second) ready for Signulous IPA Signer!
+          codesign --force --sign - --timestamp=none "Payload/VoxUniversal.app/PlugIns/VoxBroadcastExtension.appex"
+          codesign --force --sign - --timestamp=none "Payload/VoxUniversal.app"
+
+          zip -qry VoxUniversal.ipa Payload
+          zip -qry VoxUniversal_Xcode.zip VoxUniversal.xcodeproj VoxUniversal VoxBroadcastExtension project.yml
+          ls -lh VoxUniversal.ipa VoxUniversal_Xcode.zip
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoxUniversal-Bundle
+          path: |
+            VoxUniversal.ipa
+            VoxUniversal_Xcode.zip

@@ -1,0 +1,293 @@
+import Foundation
+import Network
+
+@MainActor
+final class VoxLoopbackHub {
+    static let shared = VoxLoopbackHub()
+
+    private let listenerQueue = DispatchQueue(label: "xyz.tonytk.vox.host.loopback", qos: .userInteractive)
+    private var listener: NWListener?
+    private var activeClient: NWConnection?
+    private var watchdogTimer: Timer?
+    private var lastExtensionPacketAt: TimeInterval = 0
+    private var inFlightVideoReq = false
+    private var inFlightAudioReq = false
+
+    private init() {
+        VoxAppState.shared.onControlModeChanged = { [weak self] in
+            self?.pushCurrentControlModeToExtension()
+        }
+        VoxAudioDuckingPlayer.shared.onSpeakingStateChanged = { [weak self] _ in
+            self?.pushCurrentControlModeToExtension()
+        }
+    }
+
+    func startServer() {
+        guard listener == nil else { return }
+        guard let port = NWEndpoint.Port(rawValue: 49877) else { return }
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: port)
+        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+            tcp.noDelay = true
+        }
+
+        do {
+            let lst = try NWListener(using: params)
+            lst.newConnectionHandler = { [weak self] conn in
+                Task { @MainActor in
+                    self?.acceptClient(conn)
+                }
+            }
+            lst.start(queue: listenerQueue)
+            listener = lst
+        } catch {}
+
+        watchdogTimer?.invalidate()
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self else { return }
+                let alive = (ProcessInfo.processInfo.systemUptime - self.lastExtensionPacketAt) < 4.2
+                if VoxAppState.shared.broadcastConnected != alive {
+                    VoxAppState.shared.broadcastConnected = alive
+                }
+            }
+        }
+    }
+
+    private func acceptClient(_ conn: NWConnection) {
+        activeClient?.cancel()
+        activeClient = conn
+        lastExtensionPacketAt = ProcessInfo.processInfo.systemUptime
+        VoxAppState.shared.broadcastConnected = true
+        VoxAudioDuckingPlayer.shared.startBackgroundKeepAlive()
+
+        conn.stateUpdateHandler = { [weak self] st in
+            if st == .ready {
+                Task { @MainActor in
+                    self?.pushCurrentControlModeToExtension()
+                }
+            }
+        }
+        conn.start(queue: listenerQueue)
+        readNextPacketHeader(from: conn)
+    }
+
+    func pushCurrentControlModeToExtension() {
+        guard let conn = activeClient else { return }
+        let modeByte: UInt8
+        if VoxAudioDuckingPlayer.shared.isActivelySpeakingOrCoolingDown {
+            modeByte = 3 // Anti-Echo Gate: mute .audioApp capture while Vietnamese TTS is playing!
+        } else {
+            modeByte = UInt8(VoxAppState.shared.sourceMode.rawValue)
+        }
+        let pkt = Data([0x80, modeByte])
+        conn.send(content: pkt, completion: .contentProcessed { _ in })
+    }
+
+    private nonisolated func readNextPacketHeader(from conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 5, maximumLength: 5) { [weak self] data, _, isComplete, err in
+            guard let self = self else { return }
+            guard let hdr = data, hdr.count == 5, err == nil else {
+                if !isComplete { conn.cancel() }
+                return
+            }
+            let pktType = hdr[hdr.startIndex]
+            var lenBE: UInt32 = 0
+            _ = withUnsafeMutableBytes(of: &lenBE) { dst in
+                hdr.subdata(in: (hdr.startIndex + 1)..<(hdr.startIndex + 5)).copyBytes(to: dst)
+            }
+            let payloadLen = Int(UInt32(bigEndian: lenBE))
+            if payloadLen <= 0 || payloadLen > 3_500_000 {
+                if !isComplete { self.readNextPacketHeader(from: conn) }
+                return
+            }
+            self.readExactPayload(from: conn, type: pktType, remaining: payloadLen, buffer: Data())
+        }
+    }
+
+    private nonisolated func readExactPayload(from conn: NWConnection, type: UInt8, remaining: Int, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: remaining) { [weak self] chunk, _, isComplete, err in
+            guard let self = self else { return }
+            guard let c = chunk, !c.isEmpty, err == nil else {
+                if !isComplete { conn.cancel() }
+                return
+            }
+            var acc = buffer
+            acc.append(c)
+            let left = remaining - c.count
+            if left > 0 {
+                self.readExactPayload(from: conn, type: type, remaining: left, buffer: acc)
+            } else {
+                Task { @MainActor in
+                    self.handleIncomingPacket(type: type, payload: acc)
+                }
+                self.readNextPacketHeader(from: conn)
+            }
+        }
+    }
+
+    private func handleIncomingPacket(type: UInt8, payload: Data) {
+        lastExtensionPacketAt = ProcessInfo.processInfo.systemUptime
+        if !VoxAppState.shared.broadcastConnected {
+            VoxAppState.shared.broadcastConnected = true
+        }
+        switch type {
+        case 0x01:
+            guard !inFlightVideoReq else { return }
+            inFlightVideoReq = true
+            Task {
+                defer { self.inFlightVideoReq = false }
+                await self.dispatchVideoCropJPEG(payload)
+            }
+        case 0x02:
+            // Hardware-clock Anti-Echo Gate: drop any audio utterance captured while TTS was speaking!
+            guard !VoxAudioDuckingPlayer.shared.isActivelySpeakingOrCoolingDown else { return }
+            guard !inFlightAudioReq else { return }
+            inFlightAudioReq = true
+            Task {
+                defer { self.inFlightAudioReq = false }
+                await self.dispatchAudioUtteranceWAV(payload)
+            }
+        case 0x03:
+            pushCurrentControlModeToExtension()
+        default:
+            break
+        }
+    }
+
+    // MARK: - 3-Tier Dispatch (Home LAN -> Tailscale -> 5G HTTPS Cloud Bridge)
+
+    func dispatchVideoCropJPEG(_ jpegData: Data) async {
+        let b64 = jpegData.base64EncodedString()
+        let st = VoxAppState.shared
+
+        if let directHost = directSidecarBase(for: st.activeTier) {
+            if await tryDirectSidecarCrop(baseURL: directHost, imageB64: b64) {
+                return
+            }
+        }
+        await sendCloudBridgeRequest([
+            "type": "crop_frame",
+            "image_b64": b64,
+            "voice_id": st.femaleVoice,
+            "tempo": st.tempo,
+            "clause_split": true,
+        ])
+    }
+
+    func dispatchAudioUtteranceWAV(_ wavData: Data) async {
+        let b64 = wavData.base64EncodedString()
+        let st = VoxAppState.shared
+        let guards = VoxAudioDuckingPlayer.shared.recentSpokenTexts
+
+        let payload: [String: Any] = [
+            "type": "audio_utterance",
+            "audio_b64": b64,
+            "format": "wav",
+            "out_format": "mp3",
+            "app_kind": "cinema",
+            "voice_id": st.femaleVoice,
+            "female_voice_id": st.femaleVoice,
+            "male_voice_id": st.maleVoice,
+            "fixed_audio_voice": st.autoGender ? "" : st.femaleVoice,
+            "tempo": st.tempo,
+            "echo_guard_texts": guards,
+        ]
+
+        if let directHost = directSidecarBase(for: st.activeTier),
+           let u = URL(string: directHost + "/api/vox/dub-audio") {
+            var req = URLRequest(url: u)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 10
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+            if let (d, r) = try? await URLSession.shared.data(for: req),
+               let hr = r as? HTTPURLResponse, hr.statusCode == 200 {
+                handleBridgeJSONResponse(d)
+                return
+            }
+        }
+        await sendCloudBridgeRequest(payload)
+    }
+
+    func sendCloudBridgeRequest(_ body: [String: Any], isTailFollowup: Bool = false) async {
+        let st = VoxAppState.shared
+        guard st.isPaired, let url = URL(string: st.cloudHTTPSURL) else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 13
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(st.deviceToken, forHTTPHeaderField: "X-Vox-Token")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+            let tail = handleBridgeJSONResponse(data)
+            if !isTailFollowup, let tailText = tail, !tailText.isEmpty {
+                await sendCloudBridgeRequest([
+                    "type": "cue_text",
+                    "text": tailText,
+                    "tail_only": true,
+                    "voice_id": st.femaleVoice,
+                    "tempo": st.tempo,
+                ], isTailFollowup: true)
+            }
+        } catch {}
+    }
+
+    @discardableResult
+    private func handleBridgeJSONResponse(_ data: Data) -> String? {
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (obj["ok"] as? Bool) == true,
+              (obj["empty"] as? Bool) != true else { return nil }
+        guard let b64 = (obj["audio_b64"] as? String) ?? (obj["wav_b64"] as? String),
+              let audioData = Data(base64Encoded: b64) else { return nil }
+        let fullText = (obj["text"] as? String) ?? ""
+        let spk = (obj["voice"] as? String) ?? (obj["speaker"] as? String) ?? VoxAppState.shared.femaleVoice
+        VoxAudioDuckingPlayer.shared.enqueueDubAudio(mp3OrWavData: audioData, text: fullText, speaker: spk)
+        return obj["tail_text"] as? String
+    }
+
+    private func directSidecarBase(for tier: String) -> String? {
+        if tier == "lan" { return "http://192.168.0.211:8766" }
+        if tier == "tailscale" { return "http://100.68.97.40:8766" }
+        return nil
+    }
+
+    private func tryDirectSidecarCrop(baseURL: String, imageB64: String) async -> Bool {
+        let st = VoxAppState.shared
+        guard let ocrURL = URL(string: baseURL + "/api/internal/ocr-crop"),
+              let ttsURL = URL(string: baseURL + "/api/internal/tts-wav") else { return false }
+        var ocrReq = URLRequest(url: ocrURL)
+        ocrReq.httpMethod = "POST"
+        ocrReq.timeoutInterval = 7
+        ocrReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        ocrReq.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "image_b64": imageB64,
+            "app_kind": "cinema",
+            "pre_cropped": true,
+        ])
+        guard let (od, orsp) = try? await URLSession.shared.data(for: ocrReq),
+              (orsp as? HTTPURLResponse)?.statusCode == 200,
+              let oj = (try? JSONSerialization.jsonObject(with: od)) as? [String: Any] else { return false }
+        let vi = ((oj["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if vi.count < 2 { return true }
+
+        var ttsReq = URLRequest(url: ttsURL)
+        ttsReq.httpMethod = "POST"
+        ttsReq.timeoutInterval = 8
+        ttsReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        ttsReq.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "text": vi,
+            "voice_id": st.femaleVoice,
+            "tempo": st.tempo,
+            "format": "mp3",
+            "vip": true,
+        ])
+        guard let (td, trsp) = try? await URLSession.shared.data(for: ttsReq),
+              (trsp as? HTTPURLResponse)?.statusCode == 200,
+              td.count > 128 else { return false }
+        VoxAudioDuckingPlayer.shared.enqueueDubAudio(mp3OrWavData: td, text: vi, speaker: st.femaleVoice)
+        return true
+    }
+}
