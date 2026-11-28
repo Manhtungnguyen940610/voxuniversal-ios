@@ -28,8 +28,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var lastConnectAttempt: TimeInterval = 0
     private var lastHeartbeatSent: TimeInterval = 0
 
-    // Control mode pushed from Host App over 127.0.0.1: 0=hybrid, 1=audioOnly, 2=subOnly, 3=muteAudioDuringTTS
-    private var controlMode: UInt8 = 0
+    // Control mode pushed from Host App over 127.0.0.1: 0=hybrid, 1=audioOnly (default Pure Cabin!), 2=subOnly
+    private var controlMode: UInt8 = 1
 
     // Video On-Device Apple Neural Engine [CC] Subtitle Reader (~8ms on M4/A19 Pro ANE)
     private var lastVideoSampleTime: TimeInterval = 0
@@ -56,9 +56,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var lastAudioVoiceAt: TimeInterval = 0
     private var sentFirstAudioDiag = false
     private var shortEMA: Float = 0.008
-    private let minSpeechSamples = 10400    // 0.65s minimum phrase
-    private let softSplitSamples = 18400    // 1.15s: simultaneous cabin split on >=120ms dip
-    private let maxSpeechSamples = 29600    // 1.85s: valley-seeking cut (server stitches partial words in PCM!)
+    private let minSpeechSamples = 16000    // 1.00s minimum phrase on silence
+    private let softSplitSamples = 25600    // 1.60s: simultaneous cabin split on >=160ms breath dip
+    private let maxSpeechSamples = 38400    // 2.40s: valley-seeking cut (server stitches partial words in PCM!)
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         ioQueue.async { [weak self] in
@@ -226,7 +226,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
         ioQueue.async { [weak self] in
             self?.ensureLoopbackConnected(force: false)
         }
+        // Pure Audio Guard: NEVER OCR YouTube feed thumbnails / product boxes when audio is active or in Audio-Only mode!
         if controlMode == 1 || controlMode == 3 { return }
+        if controlMode == 0 && (now - lastAudioVoiceAt) < 3.0 { return }
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         var ciImage = CIImage(cvPixelBuffer: pixelBuffer)
@@ -258,8 +260,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard let cgImg = ciContext.createCGImage(outCI, from: CGRect(x: 0, y: 0, width: targetW, height: targetH)) else { return }
 
         let req = VNRecognizeTextRequest()
-        req.recognitionLevel = .fast
-        req.usesLanguageCorrection = false
+        req.recognitionLevel = .accurate
+        req.usesLanguageCorrection = true
         let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
         do {
             try handler.perform([req])
@@ -441,7 +443,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         if !sentFirstAudioDiag && rawRMS > 0.0001 {
             sentFirstAudioDiag = true
             let det = "sr=\(Int(inSR)) ch=\(channels) bits=\(bitsPerChannel) flags=\(asbd.mFormatFlags) rawRMS=\(String(format: "%.4f", rawRMS)) conn=\(isConnected)"
-            postExtensionDiag(event: "first_audio_app_v30_ultra_realtime", detail: det)
+            postExtensionDiag(event: "first_audio_app_v31_pure_cabin", detail: det)
         }
 
         ioQueue.async { [weak self] in
@@ -451,11 +453,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func pushStreamChunk(_ samples: [Int16]) {
         if controlMode == 2 {
-            return
-        }
-        // In Hybrid mode, yield to 8ms On-Device [CC] Vision whenever active captions are firing!
-        if controlMode == 0 && (ProcessInfo.processInfo.systemUptime - lastOnDeviceCCAt) < 2.5 {
-            resetVAD(clearCarry: true)
             return
         }
         frameCarry.append(contentsOf: samples)
@@ -512,9 +509,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
         activeSpeechPCM.append(contentsOf: frame)
 
         if activeSpeechPCM.count >= softSplitSamples {
-            if frameRMS < shortEMA * 0.32 {
+            if frameRMS < shortEMA * 0.28 {
                 dipSamples += frame.count
-                if dipSamples >= 1920 {
+                if dipSamples >= 2560 {
                     commitUtteranceIfValid(minSamplesOverride: minSpeechSamples, keepOverlapSamples: 0)
                     return
                 }

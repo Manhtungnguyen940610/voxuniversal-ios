@@ -150,8 +150,14 @@ final class VoxAppState: ObservableObject {
         }
         let savedTempo = UserDefaults.standard.double(forKey: "vox_tempo")
         self.tempo = (savedTempo >= 0.90 && savedTempo <= 1.40) ? savedTempo : 1.15
-        let savedMode = UserDefaults.standard.integer(forKey: "vox_source_mode")
-        self.sourceMode = VoxCaptureSourceMode(rawValue: savedMode) ?? .hybrid
+        if !UserDefaults.standard.bool(forKey: "vox_v31_pure_audio_migrated") {
+            UserDefaults.standard.set(true, forKey: "vox_v31_pure_audio_migrated")
+            UserDefaults.standard.set(VoxCaptureSourceMode.audioOnly.rawValue, forKey: "vox_source_mode")
+            self.sourceMode = .audioOnly
+        } else {
+            let savedMode = UserDefaults.standard.integer(forKey: "vox_source_mode")
+            self.sourceMode = VoxCaptureSourceMode(rawValue: savedMode) ?? .audioOnly
+        }
     }
 
     func handleDeepLink(_ url: URL) {
