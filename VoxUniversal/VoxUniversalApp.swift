@@ -135,21 +135,24 @@ struct VoxRootTabView: View {
             PiPHostMountRepresentable()
                 .frame(width: 1, height: 1)
 
-            TabView {
+            TabView(selection: $appState.selectedTab) {
                 VoxSystemWideTabView()
                     .tabItem {
                         Label("Toàn Máy", systemImage: "waveform.circle.fill")
                     }
+                    .tag(0)
 
                 VoxWebDubTabView()
                     .tabItem {
-                        Label("Web Không QC", systemImage: "safari.fill")
+                        Label("YouTube 0.00s", systemImage: "bolt.horizontal.circle.fill")
                     }
+                    .tag(1)
 
                 SubSyncDRMTabView()
                     .tabItem {
                         Label("SubSync DRM", systemImage: "captions.bubble.fill")
                     }
+                    .tag(2)
             }
             .tint(.mint)
         }
@@ -218,6 +221,35 @@ struct VoxSystemWideTabView: View {
                     // 1-Tap ReplayKit Broadcast Button
                     BroadcastLauncherButton(isConnected: appState.broadcastConnected)
                         .frame(height: 56)
+
+                    // Zero-Delay 0.00s YouTube / Shorts Quick Launch Card
+                    HStack(spacing: 10) {
+                        Button(action: {
+                            appState.pendingWebURL = "__PASTE__"
+                            appState.selectedTab = 1
+                        }) {
+                            Label("Dán Link 0.00s Độ Trễ", systemImage: "doc.on.clipboard.fill")
+                                .font(.system(size: 13.5, weight: .heavy))
+                                .foregroundColor(.black)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(Color.cyan)
+                                .clipShape(RoundedRectangle(cornerRadius: 13))
+                        }
+
+                        Button(action: {
+                            appState.pendingWebURL = "https://m.youtube.com"
+                            appState.selectedTab = 1
+                        }) {
+                            Label("Mở YouTube 0.00s", systemImage: "play.rectangle.fill")
+                                .font(.system(size: 13.5, weight: .heavy))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(Color.white.opacity(0.11))
+                                .clipShape(RoundedRectangle(cornerRadius: 13))
+                        }
+                    }
 
                     // PiP Floating Subtitle Toggle (Default OFF per Chief's preference)
                     HStack {
@@ -336,7 +368,7 @@ struct VoxSystemWideTabView: View {
                 .padding(14)
             }
             .background(Color(red: 0.03, green: 0.05, blue: 0.09).ignoresSafeArea())
-            .navigationTitle("VoxUniversal AI v2.0")
+            .navigationTitle("VoxUniversal AI v3.0")
             .navigationBarTitleDisplayMode(.inline)
         }
     }

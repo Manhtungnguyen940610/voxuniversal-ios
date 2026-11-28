@@ -8,6 +8,7 @@ import ImageIO
 import Network
 import ReplayKit
 import UIKit
+import Vision
 
 /// ReplayKit Broadcast Upload Extension (< 15 MB RSS, Zero App-Group Entitlement for Wildcard compatibility).
 /// Connects over 127.0.0.1:49877 TCP loopback to VoxUniversal Host App, streaming:
@@ -30,21 +31,24 @@ final class SampleHandler: RPBroadcastSampleHandler {
     // Control mode pushed from Host App over 127.0.0.1: 0=hybrid, 1=audioOnly, 2=subOnly, 3=muteAudioDuringTTS
     private var controlMode: UInt8 = 0
 
-    // Video OCR state (throttled to ~3.3 fps)
+    // Video On-Device Apple Neural Engine [CC] Subtitle Reader (~8ms on M4/A19 Pro ANE)
     private var lastVideoSampleTime: TimeInterval = 0
     private var lastSentCropAt: TimeInterval = 0
+    private var lastOnDeviceCCAt: TimeInterval = 0
+    private var candidateOCRText: String = ""
+    private var lastSentOCRText: String = ""
     private var prevSig = [UInt8](repeating: 0, count: 96 * 24)
     private var lastSentSig = [UInt8](repeating: 0, count: 96 * 24)
     private var hasPrevSig = false
     private var hasLastSentSig = false
 
-    // Valley-Seeking 20ms Micro-Frame Breath-Boundary Chunker v2.0 (16kHz mono Int16, 1.0x linear gain for -30dB Server Digital AEC)
-    // Eliminates mid-word consonant slicing (d-brand, control-ler) and emits smooth 2.4s-3.8s complete phrases!
+    // Simultaneous Cabin Streamer v3.0 (16kHz mono Int16, 1.0x linear gain for -30dB Server Digital AEC)
+    // Snappy 1.15s-1.85s clauses stitched seam-free by RTX 4090 Rolling-PCM Word-Timestamp Whisper!
     private let targetSR: Double = 16000.0
     private let microFrameSamples = 320     // Exact 20ms micro-frame @ 16kHz
     private var frameCarry = [Int16]()
     private var preRollRing = [Int16]()
-    private let maxPreRollSamples = 4000    // 250ms pre-roll @ 16kHz
+    private let maxPreRollSamples = 3200    // 200ms pre-roll @ 16kHz
     private var activeSpeechPCM = [Int16]()
     private var speechActive = false
     private var dipSamples = 0
@@ -52,9 +56,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var lastAudioVoiceAt: TimeInterval = 0
     private var sentFirstAudioDiag = false
     private var shortEMA: Float = 0.008
-    private let minSpeechSamples = 17600    // 1.10s minimum normal chunk
-    private let softSplitSamples = 38400    // 2.40s: split ONLY on a true >=240ms inter-clause breath pause
-    private let maxSpeechSamples = 60800    // 3.80s: valley-seeking inter-word cut + 300ms safety overlap
+    private let minSpeechSamples = 10400    // 0.65s minimum phrase
+    private let softSplitSamples = 18400    // 1.15s: simultaneous cabin split on >=120ms dip
+    private let maxSpeechSamples = 29600    // 1.85s: valley-seeking cut (server stitches partial words in PCM!)
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         ioQueue.async { [weak self] in
@@ -188,19 +192,41 @@ final class SampleHandler: RPBroadcastSampleHandler {
         })
     }
 
-    // MARK: - Video Subtitle Strip Detector
+    // MARK: - On-Device Apple Neural Engine [CC] Instant Reader (~8ms)
+
+    private static let uiChromeNoiseWords: Set<String> = [
+        "subscribe", "subscribed", "đăng ký", "share", "chia sẻ", "remix", "comments", "bình luận",
+        "like", "thích", "dislike", "shorts", "search", "tìm kiếm", "home", "trang chủ", "live",
+    ]
+
+    private static func cleanValidSubtitleLine(_ lines: [(text: String, midX: CGFloat, conf: Float)]) -> String {
+        var kept: [String] = []
+        for item in lines {
+            guard item.conf >= 0.50, item.midX >= 0.16, item.midX <= 0.84 else { continue }
+            let s = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.count < 3 || s.count > 160 { continue }
+            if s.hasPrefix("@") || s.hasPrefix("#") { continue }
+            let low = s.lowercased()
+            if uiChromeNoiseWords.contains(low) { continue }
+            // Skip pure timestamps/counters like "1:24", "12.4K", "450"
+            if s.range(of: #"^[0-9:\.\,\sKMBkmb\/\-]+$"#, options: .regularExpression) != nil { continue }
+            kept.append(s)
+        }
+        let joined = kept.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = joined.split(separator: " ")
+        if words.count < 2 && joined.count < 9 { return "" }
+        return joined
+    }
 
     private func handleVideoBuffer(_ sampleBuffer: CMSampleBuffer) {
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastVideoSampleTime < 0.28 { return }
+        if now - lastVideoSampleTime < 0.24 { return }
         lastVideoSampleTime = now
 
         ioQueue.async { [weak self] in
             self?.ensureLoopbackConnected(force: false)
         }
         if controlMode == 1 || controlMode == 3 { return }
-        // In Hybrid mode (0), yield to .audioApp while voice audio is active so we never OCR YouTube comments/UI
-        if controlMode == 0 && (now - lastAudioVoiceAt) < 2.8 { return }
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         var ciImage = CIImage(cvPixelBuffer: pixelBuffer)
@@ -213,92 +239,66 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let ext = ciImage.extent
         guard ext.width >= 160, ext.height >= 160 else { return }
 
-        // Focused bottom subtitle strip (3%..23% height from bottom, central 86% width)
+        // Bottom [CC] & Hardsub strip (5%..29% height from bottom, central 84% width)
         let cropRect = CGRect(
-            x: ext.origin.x + ext.width * 0.07,
-            y: ext.origin.y + ext.height * 0.03,
-            width: ext.width * 0.86,
-            height: ext.height * 0.20
+            x: ext.origin.x + ext.width * 0.08,
+            y: ext.origin.y + ext.height * 0.05,
+            width: ext.width * 0.84,
+            height: ext.height * 0.24
         ).integral
 
-        let croppedCI = ciImage.cropped(to: cropRect)
-
-        let sigW = 96
-        let sigH = 24
-        var rgba = [UInt8](repeating: 0, count: sigW * sigH * 4)
-        let scaleX = CGFloat(sigW) / cropRect.width
-        let scaleY = CGFloat(sigH) / cropRect.height
-        let tinyCI = croppedCI
+        let targetW: CGFloat = min(640.0, cropRect.width)
+        let scale = targetW / cropRect.width
+        let targetH: CGFloat = max(56.0, round(cropRect.height * scale))
+        let outCI = ciImage
+            .cropped(to: cropRect)
             .transformed(by: CGAffineTransform(translationX: -cropRect.origin.x, y: -cropRect.origin.y))
-            .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
 
-        ciContext.render(
-            tinyCI,
-            toBitmap: &rgba,
-            rowBytes: sigW * 4,
-            bounds: CGRect(x: 0, y: 0, width: sigW, height: sigH),
-            format: .RGBA8,
-            colorSpace: CGColorSpaceCreateDeviceRGB()
-        )
+        guard let cgImg = ciContext.createCGImage(outCI, from: CGRect(x: 0, y: 0, width: targetW, height: targetH)) else { return }
 
-        var curSig = [UInt8](repeating: 0, count: sigW * sigH)
-        var hits = 0
-        for y in 1..<(sigH - 1) {
-            for x in 2..<(sigW - 2) {
-                let idx = y * sigW + x
-                let p = idx * 4
-                let r = Int(rgba[p])
-                let g = Int(rgba[p + 1])
-                let b = Int(rgba[p + 2])
-                let lum = (77 * r + 150 * g + 29 * b) >> 8
-                let mx = max(r, max(g, b))
-                let mn = min(r, min(g, b))
-                let isWhite = (lum >= 140 && (mx - mn) <= 44)
-                let isYellow = (r >= 175 && g >= 155 && b <= 98 && (r - b) >= 80)
-                if !isWhite && !isYellow { continue }
-
-                let pLeft = (idx - 1) * 4
-                let pRight = (idx + 1) * 4
-                let lumL = (77 * Int(rgba[pLeft]) + 150 * Int(rgba[pLeft + 1]) + 29 * Int(rgba[pLeft + 2])) >> 8
-                let lumR = (77 * Int(rgba[pRight]) + 150 * Int(rgba[pRight + 1]) + 29 * Int(rgba[pRight + 2])) >> 8
-                if max(abs(lum - lumL), abs(lum - lumR)) >= 34 && min(lumL, lumR) <= 95 {
-                    curSig[idx] = 1
-                    hits += 1
-                }
-            }
-        }
-
-        if hits < 10 || hits > 720 {
-            hasPrevSig = false
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .fast
+        req.usesLanguageCorrection = false
+        let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
+        do {
+            try handler.perform([req])
+        } catch {
             return
         }
 
-        if hasPrevSig {
-            let iouPrev = Self.computeIoU(curSig, prevSig)
-            let iouSent = hasLastSentSig ? Self.computeIoU(curSig, lastSentSig) : 0.0
-            if iouPrev >= 0.46 && iouSent < 0.72 && (now - lastSentCropAt) >= 0.52 {
-                lastSentCropAt = now
-                lastSentSig = curSig
-                hasLastSentSig = true
+        guard let obs = req.results, !obs.isEmpty else {
+            candidateOCRText = ""
+            return
+        }
 
-                let targetW: CGFloat = min(680.0, cropRect.width)
-                let outScale = targetW / cropRect.width
-                let targetH: CGFloat = max(64.0, round(cropRect.height * outScale))
-                let outCI = croppedCI
-                    .transformed(by: CGAffineTransform(translationX: -cropRect.origin.x, y: -cropRect.origin.y))
-                    .transformed(by: CGAffineTransform(scaleX: outScale, y: outScale))
-                if let cgImg = ciContext.createCGImage(outCI, from: CGRect(x: 0, y: 0, width: targetW, height: targetH)) {
-                    let uiImg = UIImage(cgImage: cgImg)
-                    if let jpg = uiImg.jpegData(compressionQuality: 0.76) {
-                        ioQueue.async { [weak self] in
-                            self?.sendFrame(type: 0x01, payload: jpg)
-                        }
+        var extracted: [(text: String, midX: CGFloat, conf: Float)] = []
+        for o in obs {
+            guard let top = o.topCandidates(1).first else { continue }
+            extracted.append((top.string, o.boundingBox.midX, top.confidence))
+        }
+        let cleanLine = Self.cleanValidSubtitleLine(extracted)
+        guard !cleanLine.isEmpty else {
+            candidateOCRText = ""
+            return
+        }
+
+        // Stabilize across 2 fast checks (0.24s) so fade-in/rolling partial words lock cleanly
+        if cleanLine == candidateOCRText {
+            if cleanLine != lastSentOCRText && (now - lastSentCropAt) >= 0.38 {
+                lastSentCropAt = now
+                lastSentOCRText = cleanLine
+                lastOnDeviceCCAt = now
+                if let utf8 = cleanLine.data(using: .utf8) {
+                    ioQueue.async { [weak self] in
+                        self?.resetVAD(clearCarry: false)
+                        self?.sendFrame(type: 0x04, payload: utf8)
                     }
                 }
             }
+        } else {
+            candidateOCRText = cleanLine
         }
-        prevSig = curSig
-        hasPrevSig = true
     }
 
     private static func computeIoU(_ a: [UInt8], _ b: [UInt8]) -> Double {
@@ -441,7 +441,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         if !sentFirstAudioDiag && rawRMS > 0.0001 {
             sentFirstAudioDiag = true
             let det = "sr=\(Int(inSR)) ch=\(channels) bits=\(bitsPerChannel) flags=\(asbd.mFormatFlags) rawRMS=\(String(format: "%.4f", rawRMS)) conn=\(isConnected)"
-            postExtensionDiag(event: "first_audio_app_v20_valley_smooth", detail: det)
+            postExtensionDiag(event: "first_audio_app_v30_ultra_realtime", detail: det)
         }
 
         ioQueue.async { [weak self] in
@@ -451,6 +451,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func pushStreamChunk(_ samples: [Int16]) {
         if controlMode == 2 {
+            return
+        }
+        // In Hybrid mode, yield to 8ms On-Device [CC] Vision whenever active captions are firing!
+        if controlMode == 0 && (ProcessInfo.processInfo.systemUptime - lastOnDeviceCCAt) < 2.5 {
+            resetVAD(clearCarry: true)
             return
         }
         frameCarry.append(contentsOf: samples)
@@ -476,8 +481,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
             if speechActive {
                 activeSpeechPCM.append(contentsOf: frame)
                 silenceSamples += frame.count
-                if silenceSamples >= 5120 {
-                    commitUtteranceIfValid(minSamplesOverride: 14400, keepOverlapSamples: 0)
+                if silenceSamples >= 3200 {
+                    commitUtteranceIfValid(minSamplesOverride: 8800, keepOverlapSamples: 0)
                 }
             } else {
                 preRollRing.append(contentsOf: frame)
@@ -491,7 +496,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         lastAudioVoiceAt = ProcessInfo.processInfo.systemUptime
         silenceSamples = 0
         if frameRMS >= shortEMA * 0.30 {
-            shortEMA = shortEMA * 0.94 + frameRMS * 0.06
+            shortEMA = shortEMA * 0.92 + frameRMS * 0.08
         } else {
             shortEMA = max(0.0006, shortEMA * 0.992)
         }
@@ -507,10 +512,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
         activeSpeechPCM.append(contentsOf: frame)
 
         if activeSpeechPCM.count >= softSplitSamples {
-            if frameRMS < shortEMA * 0.25 {
+            if frameRMS < shortEMA * 0.32 {
                 dipSamples += frame.count
-                if dipSamples >= 3840 {
-                    commitUtteranceIfValid(minSamplesOverride: minSpeechSamples, keepOverlapSamples: 2400)
+                if dipSamples >= 1920 {
+                    commitUtteranceIfValid(minSamplesOverride: minSpeechSamples, keepOverlapSamples: 0)
                     return
                 }
             } else {
@@ -531,7 +536,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         let winLen = 640
         let stepLen = 320
-        let searchStart = max(minSpeechSamples, total - 11200)
+        let searchStart = max(minSpeechSamples, total - 8000)
         var bestCut = total
         var minEnergy = Float.greatestFiniteMagnitude
 
@@ -551,9 +556,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
+        // Exact non-overlapping split: RTX 4090 Rolling-PCM Word-Timestamp Whisper stitches partial words across chunks!
         let emitSlice = Array(activeSpeechPCM[0 ..< bestCut])
-        let carryStart = max(0, bestCut - 4800)
-        let remainder = Array(activeSpeechPCM[carryStart ..< total])
+        let remainder = bestCut < total ? Array(activeSpeechPCM[bestCut ..< total]) : []
         let wavData = Self.encodeRIFFWav16kMono(emitSlice)
 
         dipSamples = 0

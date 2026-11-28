@@ -172,6 +172,16 @@ final class VoxLoopbackHub {
             }
         case 0x03:
             pushCurrentControlModeToExtension()
+        case 0x04:
+            guard VoxAppState.shared.sourceMode != .audioOnly else { return }
+            guard let ccText = String(data: payload, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  ccText.count >= 2 else { return }
+            if ccText == lastVisualSubText { return }
+            lastVisualSubText = ccText
+            lastConfirmedVisualSubAt = now
+            Task {
+                await self.dispatchFastTextDub(ccText, isTailOnly: false, voiceOverride: nil, isVisualCC: true)
+            }
         default:
             break
         }
@@ -234,16 +244,113 @@ final class VoxLoopbackHub {
            let u = URL(string: directHost + "/api/vox/dub-audio") {
             var req = URLRequest(url: u)
             req.httpMethod = "POST"
-            req.timeoutInterval = 8
+            req.timeoutInterval = 7
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
             if let (d, r) = try? await URLSession.shared.data(for: req),
                let hr = r as? HTTPURLResponse, hr.statusCode == 200 {
-                handleBridgeJSONResponse(d, isVisualCrop: false)
+                let (tail, voiceUsed) = handleBridgeJSONResponseWithVoice(d, isVisualCrop: false)
+                if let tailText = tail, !tailText.isEmpty {
+                    await dispatchFastTextDub(tailText, isTailOnly: true, voiceOverride: voiceUsed, isVisualCC: false)
+                }
                 return
             }
         }
         await sendCloudBridgeRequest(payload, isVisualCrop: false)
+    }
+
+    func dispatchFastTextDub(_ text: String, isTailOnly: Bool, voiceOverride: String?, isVisualCC: Bool, playImmediately: Bool = true) async -> Data? {
+        let st = VoxAppState.shared
+        let targetVoice = voiceOverride ?? st.femaleVoice
+        let payload: [String: Any] = [
+            "type": "dub_text",
+            "text": text,
+            "tail_only": isTailOnly,
+            "clause_split": !isTailOnly && playImmediately,
+            "profile": "ios_universal_live",
+            "voice_id": targetVoice,
+            "tempo": st.tempo,
+        ]
+        if let directHost = directSidecarBase(for: st.activeTier),
+           let u = URL(string: directHost + "/api/vox/dub-text") {
+            var req = URLRequest(url: u)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 6
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+            if let (d, r) = try? await URLSession.shared.data(for: req),
+               let hr = r as? HTTPURLResponse, hr.statusCode == 200 {
+                if !playImmediately {
+                    if let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                       let b64 = (obj["audio_b64"] as? String),
+                       let audioData = Data(base64Encoded: b64) {
+                        return audioData
+                    }
+                    return nil
+                }
+                let (tail, voiceUsed) = handleBridgeJSONResponseWithVoice(d, isVisualCrop: false)
+                if !isTailOnly, let tailText = tail, !tailText.isEmpty {
+                    await dispatchFastTextDub(tailText, isTailOnly: true, voiceOverride: voiceUsed, isVisualCC: isVisualCC)
+                }
+                return nil
+            }
+        }
+        if !playImmediately {
+            guard st.isPaired, let url = URL(string: st.cloudHTTPSURL) else { return nil }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 9
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(st.deviceToken, forHTTPHeaderField: "X-Vox-Token")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+            if let (d, r) = try? await URLSession.shared.data(for: req),
+               (r as? HTTPURLResponse)?.statusCode == 200,
+               let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+               let b64 = (obj["audio_b64"] as? String) {
+                return Data(base64Encoded: b64)
+            }
+            return nil
+        }
+        await sendCloudBridgeRequest(payload, isTailFollowup: isTailOnly, isVisualCrop: false)
+        return nil
+    }
+
+    func fetchYouTubeLookaheadCues(url: String, playheadSec: Double) async -> [[String: Any]] {
+        let st = VoxAppState.shared
+        let body: [String: Any] = [
+            "type": "yt_lookahead",
+            "url": url,
+            "playhead_sec": playheadSec,
+            "window_sec": 22.0,
+        ]
+        if let directHost = directSidecarBase(for: st.activeTier),
+           let u = URL(string: directHost + "/api/vox/yt-lookahead") {
+            var req = URLRequest(url: u)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 11
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            if let (d, r) = try? await URLSession.shared.data(for: req),
+               (r as? HTTPURLResponse)?.statusCode == 200,
+               let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+               let cues = obj["cues"] as? [[String: Any]] {
+                return cues
+            }
+        }
+        guard st.isPaired, let cloudURL = URL(string: st.cloudHTTPSURL) else { return [] }
+        var req = URLRequest(url: cloudURL)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 13
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(st.deviceToken, forHTTPHeaderField: "X-Vox-Token")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        if let (d, r) = try? await URLSession.shared.data(for: req),
+           (r as? HTTPURLResponse)?.statusCode == 200,
+           let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+           let cues = obj["cues"] as? [[String: Any]] {
+            return cues
+        }
+        return []
     }
 
     func sendCloudBridgeRequest(_ body: [String: Any], isTailFollowup: Bool = false, isVisualCrop: Bool = false) async {
@@ -258,37 +365,37 @@ final class VoxLoopbackHub {
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
-            let tail = handleBridgeJSONResponse(data, isVisualCrop: isVisualCrop)
+            let (tail, voiceUsed) = handleBridgeJSONResponseWithVoice(data, isVisualCrop: isVisualCrop)
             if !isTailFollowup, let tailText = tail, !tailText.isEmpty {
                 await sendCloudBridgeRequest([
-                    "type": "cue_text",
+                    "type": "dub_text",
                     "text": tailText,
                     "tail_only": true,
-                    "voice_id": st.femaleVoice,
+                    "voice_id": voiceUsed,
                     "tempo": st.tempo,
                 ], isTailFollowup: true, isVisualCrop: isVisualCrop)
             }
         } catch {}
     }
 
-    @discardableResult
-    private func handleBridgeJSONResponse(_ data: Data, isVisualCrop: Bool) -> String? {
+    private func handleBridgeJSONResponseWithVoice(_ data: Data, isVisualCrop: Bool) -> (String?, String) {
+        let fallbackVoice = VoxAppState.shared.femaleVoice
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               (obj["ok"] as? Bool) == true,
-              (obj["empty"] as? Bool) != true else { return nil }
+              (obj["empty"] as? Bool) != true else { return (nil, fallbackVoice) }
         guard let b64 = (obj["audio_b64"] as? String) ?? (obj["wav_b64"] as? String),
-              let audioData = Data(base64Encoded: b64) else { return nil }
-        let fullText = ((obj["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+              let audioData = Data(base64Encoded: b64) else { return (nil, fallbackVoice) }
+        let fullText = ((obj["full_text"] as? String) ?? (obj["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if isVisualCrop && fullText.count >= 2 {
             if fullText == lastVisualSubText {
-                return nil
+                return (nil, fallbackVoice)
             }
             lastVisualSubText = fullText
             lastConfirmedVisualSubAt = ProcessInfo.processInfo.systemUptime
         }
-        let spk = (obj["voice"] as? String) ?? (obj["speaker"] as? String) ?? VoxAppState.shared.femaleVoice
+        let spk = (obj["voice"] as? String) ?? (obj["speaker"] as? String) ?? fallbackVoice
         VoxAudioDuckingPlayer.shared.enqueueDubAudio(mp3OrWavData: audioData, text: fullText, speaker: spk)
-        return obj["tail_text"] as? String
+        return (obj["tail_text"] as? String, spk)
     }
 
     private func directSidecarBase(for tier: String) -> String? {

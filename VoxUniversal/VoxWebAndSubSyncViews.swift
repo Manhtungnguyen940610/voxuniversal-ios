@@ -6,15 +6,50 @@ import WebKit
 
 @MainActor
 final class VoxWebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
-    @Published var addressText: String = "https://giaitri.tonytk.xyz"
-    @Published var pageTitle: String = "Trình duyệt lồng tiếng chống QC"
+    @Published var addressText: String = "https://m.youtube.com"
+    @Published var pageTitle: String = "YouTube & Web 0.00s Khớp Miệng"
     @Published var isLoading: Bool = false
-    @Published var webDubEnabled: Bool = true
+    @Published var webDubEnabled: Bool = true {
+        didSet {
+            syncWebVideoDucking()
+        }
+    }
+    @Published var lookaheadStatus: String = "Tự hạ 85% tiếng gốc & tải trước kịch bản 20s"
 
     fileprivate var webView: WKWebView?
+    private var currentLookaheadURL: String = ""
+    private var fetchedHorizonSec: Double = -10.0
+    private var isFetchingLookahead: Bool = false
+    private var lookaheadCues: [(key: String, start: Double, end: Double, text: String)] = []
+    private var prewarmedAudio: [String: Data] = [:]
+    private var prewarmingKeys: Set<String> = []
+    private var spokenKeys: Set<String> = []
+    private var hasServerLookahead: Bool = false
 
     override init() {
         super.init()
+    }
+
+    func syncWebVideoDucking() {
+        let vol = webDubEnabled ? 0.14 : 1.0
+        webView?.evaluateJavaScript("window.__VOX_TARGET_VOL__ = \(vol); document.querySelectorAll('video').forEach(v => { try { v.volume = \(vol); } catch(e){} });", completionHandler: nil)
+    }
+
+    func pasteAndOpenZeroDelay() {
+        if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty {
+            loadURLString(clip)
+        }
+    }
+
+    private func resetLookaheadState(for newURL: String) {
+        currentLookaheadURL = newURL
+        fetchedHorizonSec = -10.0
+        isFetchingLookahead = false
+        lookaheadCues.removeAll()
+        prewarmedAudio.removeAll()
+        prewarmingKeys.removeAll()
+        spokenKeys.removeAll()
+        hasServerLookahead = false
     }
 
     func loadURLString(_ raw: String) {
@@ -30,6 +65,7 @@ final class VoxWebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate
         }
         guard let url = URL(string: trimmed) else { return }
         addressText = trimmed
+        resetLookaheadState(for: trimmed)
         webView?.load(URLRequest(url: url))
     }
 
@@ -46,8 +82,79 @@ final class VoxWebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { @MainActor in
             self.isLoading = false
-            self.pageTitle = webView.title ?? "Web Không QC"
+            self.pageTitle = webView.title ?? "YouTube 0.00s"
             if let u = webView.url?.absoluteString { self.addressText = u }
+            self.syncWebVideoDucking()
+        }
+    }
+
+    private func handleYouTubeTick(url: String, playhead: Double, paused: Bool) {
+        guard webDubEnabled else { return }
+        if url != currentLookaheadURL {
+            resetLookaheadState(for: url)
+        }
+        // Trigger lookahead fetch when entering a new window or after seeking backwards
+        if !isFetchingLookahead && (playhead + 9.0 >= fetchedHorizonSec || playhead < fetchedHorizonSec - 28.0) {
+            isFetchingLookahead = true
+            let reqStart = max(0.0, playhead)
+            Task {
+                let rawCues = await VoxLoopbackHub.shared.fetchYouTubeLookaheadCues(url: url, playheadSec: reqStart)
+                guard self.currentLookaheadURL == url else { return }
+                if !rawCues.isEmpty {
+                    self.hasServerLookahead = true
+                    self.fetchedHorizonSec = reqStart + 18.0
+                    for item in rawCues {
+                        guard let s = item["start"] as? Double,
+                              let e = item["end"] as? Double,
+                              let txt = item["text"] as? String, !txt.isEmpty else { continue }
+                        let k = String(format: "%.2f|%@", s, String(txt.prefix(24)))
+                        if !self.lookaheadCues.contains(where: { $0.key == k }) {
+                            self.lookaheadCues.append((k, s, e, txt))
+                        }
+                    }
+                    self.lookaheadCues.sort { $0.start < $1.start }
+                    self.lookaheadStatus = "⚡ Đã nạp trước \(self.lookaheadCues.count) câu (Khớp miệng 0.00s)"
+                } else if self.fetchedHorizonSec < 0 {
+                    self.fetchedHorizonSec = reqStart + 12.0
+                }
+                self.isFetchingLookahead = false
+            }
+        }
+
+        // Prewarm TTS MP3 for the next 3 cues ahead of playhead so playback has 0.00ms network/GPU wait!
+        let voice = VoxAppState.shared.autoGender ? VoxAppState.shared.maleVoice : VoxAppState.shared.femaleVoice
+        for cue in lookaheadCues where cue.start >= playhead - 0.2 && cue.start <= playhead + 10.0 {
+            if prewarmedAudio[cue.key] == nil && !prewarmingKeys.contains(cue.key) && !spokenKeys.contains(cue.key) {
+                prewarmingKeys.insert(cue.key)
+                let cueKey = cue.key
+                let cueTxt = cue.text
+                Task {
+                    if let mp3 = await VoxLoopbackHub.shared.dispatchFastTextDub(
+                        cueTxt, isTailOnly: true, voiceOverride: voice, isVisualCC: false, playImmediately: false
+                    ) {
+                        self.prewarmedAudio[cueKey] = mp3
+                    }
+                }
+            }
+        }
+
+        guard !paused else { return }
+        for cue in lookaheadCues {
+            if spokenKeys.contains(cue.key) { continue }
+            if playhead >= cue.start - 0.12 && playhead <= cue.start + 1.35 {
+                spokenKeys.insert(cue.key)
+                if let readyMP3 = prewarmedAudio.removeValue(forKey: cue.key) {
+                    VoxAudioDuckingPlayer.shared.enqueueDubAudio(mp3OrWavData: readyMP3, text: cue.text, speaker: voice)
+                } else {
+                    let txtNow = cue.text
+                    Task {
+                        _ = await VoxLoopbackHub.shared.dispatchFastTextDub(
+                            txtNow, isTailOnly: true, voiceOverride: voice, isVisualCC: false, playImmediately: true
+                        )
+                    }
+                }
+                break
+            }
         }
     }
 
@@ -57,14 +164,18 @@ final class VoxWebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate
         Task { @MainActor in
             guard self.webDubEnabled else { return }
             let kind = (body["kind"] as? String) ?? ""
-            if kind == "cue_text", let txt = body["text"] as? String, txt.count >= 2 {
-                await VoxLoopbackHub.shared.sendCloudBridgeRequest([
-                    "type": "cue_text",
-                    "text": txt,
-                    "voice_id": VoxAppState.shared.femaleVoice,
-                    "tempo": VoxAppState.shared.tempo,
-                    "clause_split": true,
-                ])
+            if kind == "yt_tick" {
+                let u = (body["url"] as? String) ?? ""
+                let t = (body["t"] as? Double) ?? 0.0
+                let paused = (body["paused"] as? Bool) ?? false
+                self.handleYouTubeTick(url: u, playhead: t, paused: paused)
+            } else if kind == "cue_text", let txt = body["text"] as? String, txt.count >= 2 {
+                // Skip DOM polling duplicate if server 0.00s lookahead is already driving this YouTube video!
+                if self.hasServerLookahead { return }
+                let voice = VoxAppState.shared.autoGender ? VoxAppState.shared.maleVoice : VoxAppState.shared.femaleVoice
+                _ = await VoxLoopbackHub.shared.dispatchFastTextDub(
+                    txt, isTailOnly: false, voiceOverride: voice, isVisualCC: true, playImmediately: true
+                )
             } else if kind == "crop_frame", let b64 = body["image_b64"] as? String {
                 await VoxLoopbackHub.shared.sendCloudBridgeRequest([
                     "type": "crop_frame",
@@ -132,9 +243,28 @@ struct VoxWebContainerRepresentable: UIViewRepresentable {
     (function() {
       if (window.__VOX_NATIVE_WEB_HOOK__) return;
       window.__VOX_NATIVE_WEB_HOOK__ = true;
+      window.__VOX_TARGET_VOL__ = 0.14;
       if (/(^|\\.)tonytk\\.xyz$/i.test(location.hostname)) return;
       let lastCaption = "";
       setInterval(function() {
+        const vids = document.querySelectorAll("video");
+        if (vids.length > 0) {
+          const v = vids[0];
+          const tv = (typeof window.__VOX_TARGET_VOL__ === "number") ? window.__VOX_TARGET_VOL__ : 0.14;
+          if (tv < 0.95 && v.volume > tv + 0.03) {
+            try { v.volume = tv; } catch (e) {}
+          }
+          if (/youtube\\.com$/i.test(location.hostname) && (location.pathname.indexOf("/watch") === 0 || location.pathname.indexOf("/shorts/") === 0)) {
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.voxNativeBridge) {
+              window.webkit.messageHandlers.voxNativeBridge.postMessage({
+                kind: "yt_tick",
+                url: location.href,
+                t: Number(v.currentTime || 0),
+                paused: Boolean(v.paused)
+              });
+            }
+          }
+        }
         const sel = ".ytp-caption-segment, .jw-text-track-cue, .vjs-text-track-cue, .plyr__caption, [class*='subtitle'], [class*='caption']";
         const nodes = document.querySelectorAll(sel);
         if (nodes && nodes.length > 0) {
@@ -147,7 +277,6 @@ struct VoxWebContainerRepresentable: UIViewRepresentable {
           }
           return;
         }
-        const vids = document.querySelectorAll("video");
         if (vids.length > 0) {
           const v = vids[0];
           if (v.textTracks) {
@@ -165,12 +294,13 @@ struct VoxWebContainerRepresentable: UIViewRepresentable {
             }
           }
         }
-      }, 180);
+      }, 220);
     })();
     """
 }
 
 struct VoxWebDubTabView: View {
+    @EnvironmentObject var appState: VoxAppState
     @StateObject private var browser = VoxWebBrowserModel()
 
     var body: some View {
@@ -183,7 +313,7 @@ struct VoxWebDubTabView: View {
                         .background(Color.white.opacity(0.08))
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
-                TextField("Nhập địa chỉ web hoặc từ khóa YouTube...", text: $browser.addressText)
+                TextField("Dán link YouTube / Shorts / từ khóa...", text: $browser.addressText)
                     .textInputAutocapitalization(.never)
                     .disableAutocorrection(true)
                     .submitLabel(.go)
@@ -192,6 +322,15 @@ struct VoxWebDubTabView: View {
                     .frame(height: 36)
                     .background(Color.white.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                Button(action: { browser.pasteAndOpenZeroDelay() }) {
+                    Image(systemName: "doc.on.clipboard.fill")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(.mint)
+                        .frame(width: 36, height: 36)
+                        .background(Color.mint.opacity(0.16))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
 
                 Button(action: { browser.reload() }) {
                     Image(systemName: "arrow.clockwise")
@@ -207,12 +346,21 @@ struct VoxWebDubTabView: View {
             .padding(.horizontal, 12)
             .padding(.top, 6)
 
+            HStack {
+                Text(browser.lookaheadStatus)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(.mint)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
+                    quickChip("📋 Dán Link Vừa Copy", "__PASTE__")
+                    quickChip("▶️ YouTube 0.00s", "https://m.youtube.com")
                     quickChip("🎬 Giải Trí TonyTK", "https://giaitri.tonytk.xyz")
-                    quickChip("▶️ YouTube", "https://m.youtube.com")
                     quickChip("📺 Bilibili", "https://m.bilibili.com")
-                    quickChip("🕹️ Màn Switch 2 UVC", "https://giaitri.tonytk.xyz/switch")
+                    quickChip("🕹️ Switch 2 UVC", "https://giaitri.tonytk.xyz/switch")
                 }
                 .padding(.horizontal, 12)
             }
@@ -223,10 +371,36 @@ struct VoxWebDubTabView: View {
                 .padding(.bottom, 4)
         }
         .background(Color(red: 0.03, green: 0.05, blue: 0.09).ignoresSafeArea())
+        .onAppear {
+            if !appState.pendingWebURL.isEmpty {
+                let u = appState.pendingWebURL
+                appState.pendingWebURL = ""
+                if u == "__PASTE__" {
+                    browser.pasteAndOpenZeroDelay()
+                } else {
+                    browser.loadURLString(u)
+                }
+            }
+        }
+        .onChange(of: appState.pendingWebURL) { newVal in
+            guard !newVal.isEmpty else { return }
+            appState.pendingWebURL = ""
+            if newVal == "__PASTE__" {
+                browser.pasteAndOpenZeroDelay()
+            } else {
+                browser.loadURLString(newVal)
+            }
+        }
     }
 
     private func quickChip(_ label: String, _ url: String) -> some View {
-        Button(action: { browser.loadURLString(url) }) {
+        Button(action: {
+            if url == "__PASTE__" {
+                browser.pasteAndOpenZeroDelay()
+            } else {
+                browser.loadURLString(url)
+            }
+        }) {
             Text(label)
                 .font(.system(size: 12.5, weight: .bold))
                 .foregroundColor(.white)

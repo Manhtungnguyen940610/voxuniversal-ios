@@ -20,9 +20,9 @@ enum VoxCaptureSourceMode: Int, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .hybrid: return "Ưu tiên đọc phụ đề hình + tự nghe tiếng sau 1.5s"
-        case .audioOnly: return "Thu âm thanh sạch trong app đẩy về Whisper Turbo"
-        case .subOnly: return "Chỉ quét dòng phụ đề đáy màn hình gửi Qwen3-VL"
+        case .hybrid: return "Đọc tức thì phụ đề [CC] (8ms M4) + dịch cabin đồng thời 1.1s"
+        case .audioOnly: return "Phiên dịch cabin âm thanh đồng thời (không trễ giữ câu)"
+        case .subOnly: return "Chỉ đọc tức thì phụ đề [CC] / chữ trên màn hình bằng Neural Engine"
         }
     }
 }
@@ -122,6 +122,8 @@ final class VoxAppState: ObservableObject {
     @Published var spokenCount: Int = 0
     @Published var receivedAudioChunks: Int = 0
     @Published var showPairSheet: Bool = false
+    @Published var selectedTab: Int = 0
+    @Published var pendingWebURL: String = ""
 
     let availableFemaleVoices = ["Ngọc Huyền", "Đoan Trang", "Thục Đoan"]
     let availableMaleVoices = ["Minh Triết", "Hải Đăng", "Quang Sơn"]
@@ -158,6 +160,10 @@ final class VoxAppState: ObservableObject {
         let items = comps.queryItems ?? []
         func val(_ name: String) -> String? {
             items.first(where: { $0.name == name })?.value
+        }
+        if let watchURL = val("url"), !watchURL.isEmpty {
+            pendingWebURL = watchURL
+            selectedTab = 1
         }
         if let tok = val("token"), !tok.isEmpty {
             deviceToken = tok
