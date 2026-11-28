@@ -191,7 +191,7 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
     private func playNextInQueue() {
         guard !speechQueue.isEmpty else {
             activeSpeechPlayer = nil
-            speakingUntilUptime = ProcessInfo.processInfo.systemUptime + 0.38
+            speakingUntilUptime = ProcessInfo.processInfo.systemUptime + 0.08
             configureAudioSession(duckOthers: false)
             ensureKeepAliveActive()
             onSpeakingStateChanged?(false)
@@ -206,10 +206,10 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
             player.delegate = self
             player.enableRate = true
             player.volume = 1.0
-            player.rate = !speechQueue.isEmpty ? 1.12 : 1.0
+            player.rate = !speechQueue.isEmpty ? 1.18 : 1.04
             player.prepareToPlay()
-            let effDur = max(0.35, player.duration / Double(player.rate))
-            speakingUntilUptime = ProcessInfo.processInfo.systemUptime + effDur + 0.42
+            let effDur = max(0.30, player.duration / Double(player.rate))
+            speakingUntilUptime = ProcessInfo.processInfo.systemUptime + effDur + 0.08
             activeSpeechPlayer = player
             onSpeakingStateChanged?(true)
 
@@ -232,14 +232,11 @@ final class VoxAudioDuckingPlayer: NSObject, AVAudioPlayerDelegate {
 
     private func configureAudioSession(duckOthers: Bool) {
         let session = AVAudioSession.sharedInstance()
-        // Never reconfigure category while in background (can fail when YouTube owns foreground audio);
-        // only setCategory once or when in foreground.
-        if !sessionCategoryInitialized || UIApplication.shared.applicationState == .active {
-            var opts: AVAudioSession.CategoryOptions = [.mixWithOthers]
-            if duckOthers && UIApplication.shared.applicationState == .active {
-                opts.insert(.duckOthers)
-            }
-            try? session.setCategory(.playback, mode: .default, options: opts)
+        // Configure once with [.mixWithOthers, .duckOthers] so original CS2 / YouTube English audio
+        // sits comfortably at ~35% while Vietnamese commentary plays at 100% clarity without background setCategory failures!
+        if !sessionCategoryInitialized {
+            let opts: AVAudioSession.CategoryOptions = [.mixWithOthers, .duckOthers]
+            try? session.setCategory(.playback, mode: .spokenAudio, options: opts)
             sessionCategoryInitialized = true
         }
         try? session.setActive(true, options: [])

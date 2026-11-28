@@ -153,8 +153,6 @@ final class VoxLoopbackHub {
             }
         case 0x02:
             guard VoxAppState.shared.sourceMode != .subOnly else { return }
-            // Hardware-clock Anti-Echo Gate: drop any audio utterance captured while TTS was speaking
-            guard !VoxAudioDuckingPlayer.shared.isActivelySpeakingOrCoolingDown else { return }
             // In Hybrid mode, yield ONLY if a REAL visual subtitle was confirmed by the server within the last 2.2s
             if VoxAppState.shared.sourceMode == .hybrid && (now - lastConfirmedVisualSubAt) < 2.2 {
                 return
@@ -163,6 +161,8 @@ final class VoxLoopbackHub {
             if VoxAppState.shared.spokenCount == 0 {
                 VoxAppState.shared.lastSubtitle = "🎧 Đang dịch câu thoại #\(VoxAppState.shared.receivedAudioChunks) từ ứng dụng..."
             }
+            // True Pipelined Translation: even while AVAudioPlayer is speaking the current sentence,
+            // immediately translate the flushed pre-TTS utterance on RTX 4090 so the next sentence plays with 0ms gap!
             if inFlightAudioReq {
                 pendingAudioWAV = payload
                 return
@@ -182,9 +182,7 @@ final class VoxLoopbackHub {
         var current: Data? = initialWAV
         while let wav = current {
             pendingAudioWAV = nil
-            if !VoxAudioDuckingPlayer.shared.isActivelySpeakingOrCoolingDown {
-                await dispatchAudioUtteranceWAV(wav)
-            }
+            await dispatchAudioUtteranceWAV(wav)
             current = pendingAudioWAV
         }
         inFlightAudioReq = false

@@ -38,7 +38,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var hasPrevSig = false
     private var hasLastSentSig = false
 
-    // Audio VAD state (16kHz mono Int16) — tuned for YouTube / TikTok with background music
+    // Audio VAD + AGC state (16kHz mono Int16) — tuned for fast CS2 Esports casts & YouTube at any device volume
     private let targetSR: Double = 16000.0
     private var preRollRing = [Int16]()
     private let maxPreRollSamples = 3200    // 200ms pre-roll @ 16kHz
@@ -47,12 +47,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var silenceSamples = 0
     private var lastAudioVoiceAt: TimeInterval = 0
     private var sentFirstAudioDiag = false
-    private var peakUtteranceRMS: Float = 0.02
-    private var noiseFloorRMS: Float = 0.008
-    private let silenceCommitSamples = 2560 // 160ms dip commits utterance
-    private let minSpeechSamples = 3600     // 225ms minimum valid utterance
-    private let softSplitSamples = 25600    // 1.6s: commit on any brief pause
-    private let maxSpeechSamples = 38400    // 2.4s: forced commit for nonstop YouTube talkers
+    private var rollingPeakRMS: Float = 0.012
+    private var peakUtteranceRMS: Float = 0.03
+    private var noiseFloorRMS: Float = 0.010
+    private let silenceCommitSamples = 3520 // 220ms pause commits phrase
+    private let minSpeechSamples = 11200    // 700ms minimum normal phrase (no 1-word scraps)
+    private let softSplitSamples = 22400    // 1.40s: commit on any 110ms micro-pause
+    private let maxSpeechSamples = 32000    // 2.00s: fast cap for nonstop CS2 shoutcasters
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         ioQueue.async { [weak self] in
@@ -160,8 +161,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 if d[d.startIndex] == 0x80 {
                     let newMode = d[d.startIndex + 1]
                     if newMode == 3 && self.controlMode != 3 {
-                        // Host App started speaking Vietnamese TTS -> wipe VAD immediately so 0% echo leaks
-                        self.resetVAD()
+                        // Host App just started speaking previous sentence -> flush any clean pre-TTS speech (>=0.55s)
+                        // so RTX 4090 translates the next sentence in parallel while the speaker plays!
+                        self.commitUtteranceIfValid(minSamplesOverride: 8800, keepOverlap: false)
                     }
                     self.controlMode = newMode
                 }
@@ -424,53 +426,77 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
-        // Downsample to 16kHz mono Int16
+        // Downsample to 16kHz mono + Auto-Gain Control (AGC) so low iPad volume (e.g. rms=0.005) still triggers VAD & Whisper cleanly
         let step = inSR / targetSR
         let outCount = Int(Double(monoFloat.count) / step)
         guard outCount > 0 else { return }
-        var pcm16k = [Int16](repeating: 0, count: outCount)
-        var sumSq: Float = 0
+
+        var rawSumSq: Float = 0
         for i in 0..<outCount {
             let srcIdx = min(monoFloat.count - 1, Int(Double(i) * step))
-            let v = max(-1.0, min(1.0, monoFloat[srcIdx]))
-            sumSq += v * v
+            let v = monoFloat[srcIdx]
+            rawSumSq += v * v
+        }
+        let rawRMS = sqrt(rawSumSq / Float(outCount))
+
+        if rawRMS >= 0.00035 {
+            rollingPeakRMS = max(0.0025, max(rawRMS, rollingPeakRMS * 0.993))
+        }
+        let agcGain: Float = (rawRMS >= 0.00035) ? min(24.0, max(1.0, 0.085 / rollingPeakRMS)) : 1.0
+
+        var pcm16k = [Int16](repeating: 0, count: outCount)
+        var normSumSq: Float = 0
+        for i in 0..<outCount {
+            let srcIdx = min(monoFloat.count - 1, Int(Double(i) * step))
+            let v = max(-1.0, min(1.0, monoFloat[srcIdx] * agcGain))
+            normSumSq += v * v
             pcm16k[i] = Int16(v * 32767.0)
         }
-        let rms = sqrt(sumSq / Float(outCount))
+        let rms = sqrt(normSumSq / Float(outCount))
 
-        if !sentFirstAudioDiag && rms > 0.002 {
+        if !sentFirstAudioDiag && rawRMS > 0.001 {
             sentFirstAudioDiag = true
-            let det = "sr=\(Int(inSR)) ch=\(channels) bits=\(bitsPerChannel) flags=\(asbd.mFormatFlags) bytes=\(totalBytes) rms=\(String(format: "%.4f", rms)) conn=\(isConnected)"
-            postExtensionDiag(event: "first_audio_app", detail: det)
+            let det = "sr=\(Int(inSR)) ch=\(channels) bits=\(bitsPerChannel) flags=\(asbd.mFormatFlags) rawRMS=\(String(format: "%.4f", rawRMS)) normRMS=\(String(format: "%.4f", rms)) gain=\(String(format: "%.1f", agcGain)) conn=\(isConnected)"
+            postExtensionDiag(event: "first_audio_app_v12", detail: det)
         }
 
         ioQueue.async { [weak self] in
-            self?.pushVADChunk(pcm16k, rms: rms)
+            self?.pushVADChunk(pcm16k, rms: rms, rawRMS: rawRMS)
         }
     }
 
-    private func pushVADChunk(_ samples: [Int16], rms: Float) {
+    private func pushVADChunk(_ samples: [Int16], rms: Float, rawRMS: Float) {
         if controlMode == 2 || controlMode == 3 {
-            resetVAD()
             return
         }
 
-        // Track adaptive background music / ambient floor
+        if rawRMS < 0.00030 {
+            // True digital silence between clips
+            if speechActive {
+                activeSpeechPCM.append(contentsOf: samples)
+                silenceSamples += samples.count
+                if silenceSamples >= 2400 {
+                    commitUtteranceIfValid(minSamplesOverride: 8800, keepOverlap: false)
+                }
+            }
+            return
+        }
+
         if rms < noiseFloorRMS {
             noiseFloorRMS = noiseFloorRMS * 0.85 + rms * 0.15
         } else {
-            noiseFloorRMS = min(0.035, noiseFloorRMS * 0.995 + rms * 0.005)
+            noiseFloorRMS = min(0.040, noiseFloorRMS * 0.995 + rms * 0.005)
         }
 
-        let startThreshold = max(0.009, min(0.042, noiseFloorRMS * 1.65))
-        let keepThreshold = max(0.008, startThreshold * 0.78, speechActive ? (peakUtteranceRMS * 0.24) : 0.008)
+        let startThreshold = max(0.016, min(0.052, noiseFloorRMS * 1.55))
+        let keepThreshold = max(0.012, startThreshold * 0.76, speechActive ? (peakUtteranceRMS * 0.26) : 0.012)
         let isVoice = speechActive ? (rms >= keepThreshold) : (rms >= startThreshold)
 
         if isVoice {
             lastAudioVoiceAt = ProcessInfo.processInfo.systemUptime
             if !speechActive {
                 speechActive = true
-                peakUtteranceRMS = max(rms, 0.015)
+                peakUtteranceRMS = max(rms, 0.025)
                 activeSpeechPCM.removeAll(keepingCapacity: true)
                 activeSpeechPCM.append(contentsOf: preRollRing)
             } else if rms > peakUtteranceRMS {
@@ -479,16 +505,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
             activeSpeechPCM.append(contentsOf: samples)
             silenceSamples = 0
             if activeSpeechPCM.count >= maxSpeechSamples {
-                commitUtteranceIfValid()
+                commitUtteranceIfValid(minSamplesOverride: minSpeechSamples, keepOverlap: true)
             }
         } else {
             if speechActive {
                 activeSpeechPCM.append(contentsOf: samples)
                 silenceSamples += samples.count
-                // Commit faster (after 110ms dip) once utterance already has >= 1.8s of speech
-                let reqSilence = (activeSpeechPCM.count >= softSplitSamples) ? 1760 : silenceCommitSamples
+                let reqSilence = (activeSpeechPCM.count >= softSplitSamples) ? 1600 : silenceCommitSamples
                 if silenceSamples >= reqSilence {
-                    commitUtteranceIfValid()
+                    commitUtteranceIfValid(minSamplesOverride: minSpeechSamples, keepOverlap: false)
                 }
             } else {
                 preRollRing.append(contentsOf: samples)
@@ -499,10 +524,20 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
-    private func commitUtteranceIfValid() {
-        defer { resetVAD() }
-        guard speechActive, activeSpeechPCM.count >= minSpeechSamples else { return }
+    private func commitUtteranceIfValid(minSamplesOverride: Int? = nil, keepOverlap: Bool = false) {
+        let minReq = minSamplesOverride ?? minSpeechSamples
+        guard speechActive, activeSpeechPCM.count >= minReq else {
+            resetVAD()
+            return
+        }
         let wavData = Self.encodeRIFFWav16kMono(activeSpeechPCM)
+        let tailOverlap: [Int16] = (keepOverlap && activeSpeechPCM.count > 1600)
+            ? Array(activeSpeechPCM.suffix(1600))
+            : []
+        resetVAD()
+        if !tailOverlap.isEmpty {
+            preRollRing.append(contentsOf: tailOverlap)
+        }
         sendFrame(type: 0x02, payload: wavData)
     }
 
